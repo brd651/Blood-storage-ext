@@ -22,7 +22,7 @@ def run_fixtures(source, name):
         subprocess.run([BLOOD, "test", name, "--engine", "native", "--release", "--guard=underflow"],
                        cwd=project, check=True, timeout=180)
 
-# This file was written with Blood-storage 0.1.0 and Blood 0.0.25.
+# This file was written with Blood-storage-ext 0.1.0 and Blood 0.0.25.
 run_fixtures(r'''
 test "restore 0.1.0 log through current compact backup" {
  provide { Native } {
@@ -44,5 +44,5 @@ test "restore 0.1.0 log through current compact backup" {
   assert count(saved) == 1
  }
 }
-''', "blood_storage")
+''', "blood_storage_ext")
 print("PASS 0.1.0 fixture replay, compaction and restore")

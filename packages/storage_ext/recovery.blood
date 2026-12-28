@@ -1,0 +1,28 @@
+namespace blood_storage_ext
+
+priv enum Frame { End, Torn, Data { len: u64, count: u64 } }
+// All readers use the same structural validation before interpreting a batch.
+priv fn scan_frame(fd: i32, offset: u64, mut payload: [u8]) -> Frame needs { Native } fails { Error } {
+ let header = [0u8;16]
+ let n = read_up_to(fd,offset,mut header)
+ if n < 0 { fail Error.Io }
+ if n == 0 { return .End }
+ if n < 16 { return .Torn }
+ if std.bytes.load_u32_le(header,0).to_u64() != 0x31545342 { fail Error.Corrupt }
+ let len = std.bytes.load_u32_le(header,4).to_u64()
+ let count = std.bytes.load_u32_le(header,8).to_u64()
+ if len > CAP || len > payload.len() || count == 0 || count > len/9 ||
+  offset > 0x7fffffffffffffff-16-len { fail Error.Corrupt }
+ let got = read_up_to(fd,offset+16,mut payload[0..len])
+ if got < 0 { fail Error.Io }
+ if got.to_u64() < len { return .Torn }
+ if std.hash.crc32(payload[0..len]) != std.bytes.load_u32_le(header,12) || !valid(payload[0..len],count) { fail Error.Corrupt }
+ .Data { len, count }
+}
+
+/// Statistics from opening this handle. Subsequent commits do not change them.
+@derive(Copy)
+pub struct RecoveryStats {
+ pub frames: u64, pub valid_bytes: u64, pub recovered_tail: bool
+}
+pub fn recovery_stats(db: Store) -> RecoveryStats { db.recovery }

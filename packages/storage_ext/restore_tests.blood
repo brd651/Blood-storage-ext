@@ -1,0 +1,93 @@
+namespace blood_storage_ext
+
+test "restore publication preserves names and distinguishes visible failures" {
+ provide { Native, std.Unsafe } {
+  let dir = Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = Native.close(3,dir) }
+  let src = c"blood-storage-ext-restore-pub-source.log"
+  let tmp = c"blood-storage-ext-restore-pub-temp.log"
+  let dst = c"blood-storage-ext-restore-pub-dest.log"
+  defer { let _ = Native.unlink(263,dir.to_i64(),src,0) }
+  defer { let _ = Native.unlink(263,dir.to_i64(),tmp,0) }
+  defer { let _ = Native.unlink(263,dir.to_i64(),dst,0) }
+  {
+   let db = create_at(dir,src)?
+   defer { let _ = try close(move db) }
+   let b = Batch.new()
+   assert b.put(b"key",b"value")
+   commit(mut db,b)?
+  }
+  assert (try restore_publish(dir,src,c"../bad",dst)) is .Err(Error.Invalid)
+  assert (try restore_publish(dir,src,tmp,c"/bad")) is .Err(Error.Invalid)
+  for stage in 1u32..5u32 {
+   assert (try restore_publish_fault(dir,src,tmp,dst,stage)).is_err()
+   assert Native.open(257,dir.to_i64(),dst,0x80000,0) < 0
+   assert Native.open(257,dir.to_i64(),tmp,0x80000,0) < 0
+  }
+  // Rename succeeded, but directory synchronization failed.
+  assert (try restore_publish_fault(dir,src,tmp,dst,5)) is .Err(Error.PublishedUnsynced)
+  assert (try restore_publish(dir,src,tmp,dst)).is_err()
+  assert replay_check(c"/tmp/blood-storage-ext-restore-pub-dest.log")?.status is .Complete
+  assert Native.unlink(263,dir.to_i64(),dst,0) == 0
+  // Rename and directory sync succeeded, but closing the owned directory
+  // duplicate reports failure. The published file must remain visible.
+  assert (try restore_publish_fault(dir,src,tmp,dst,6)) is .Err(Error.PublishedUnsynced)
+  assert replay_check(c"/tmp/blood-storage-ext-restore-pub-dest.log")?.status is .Complete
+  assert Native.unlink(263,dir.to_i64(),dst,0) == 0
+  assert (try restore_publish(dir,src,tmp,dst)).is_ok()
+  assert replay_check(c"/tmp/blood-storage-ext-restore-pub-dest.log")?.status is .Complete
+  assert replay_check(c"/tmp/blood-storage-ext-restore-pub-source.log")?.status is .Complete
+ }
+}
+
+test "restore preserves source and matches ordered prefix ranges" {
+ provide { Native } {
+  let original = c"/tmp/blood-storage-ext-range-source.log"
+  let backup = c"/tmp/blood-storage-ext-range-backup.log"
+  let restored = c"/tmp/blood-storage-ext-range-restored.log"
+  defer { let _ = try remove(original) }
+  defer { let _ = try remove(backup) }
+  defer { let _ = try remove(restored) }
+  let db = create(original)?
+  let b = Batch.new()
+  assert b.put(b"seg/02",b"two")
+  assert b.put(b"seg/01",b"one")
+  assert b.put(b"other/01",b"other")
+  assert b.put(b"seg/03",b"three")
+  assert (try commit(mut db,b)).is_ok()
+  assert (try checkpoint(db,backup)).is_ok()
+  assert (try close(move db)).is_ok()
+  let backup_fd = Native.open(257,-100,backup,0x80000,0).to_i32()
+  assert backup_fd >= 0
+  // Linux fchmod to owner-read-only before exercising restore.
+  assert Native.truncate(91,backup_fd,256) == 0
+  let _ = Native.close(3,backup_fd)
+  assert (try restore(backup,restored)).is_ok()
+  let a = verify(backup) catch { _ => { assert false; return } }
+  let bcheck = verify(restored) catch { _ => { assert false; return } }
+  assert a.bytes == bcheck.bytes && !a.incomplete_tail && !bcheck.incomplete_tail
+  let copy = open(restored)?
+  let cursor = prefix_cursor(copy,b"seg/") catch { _ => { assert false; return } }
+  let key = [0u8;128]
+  let value = [0u8;4096]
+  assert (try next(copy,mut cursor,mut key,mut value)) is .Ok(.Some((6,3)))
+  assert key[0..6] == b"seg/01" && value[0..3] == b"one"
+  assert (try next(copy,mut cursor,mut key,mut value)) is .Ok(.Some((6,3)))
+  assert key[0..6] == b"seg/02" && value[0..3] == b"two"
+  assert (try next(copy,mut cursor,mut key,mut value)) is .Ok(.Some((6,5)))
+  assert key[0..6] == b"seg/03" && value[0..5] == b"three"
+  assert (try next(copy,mut cursor,mut key,mut value)) is .Ok(.None)
+  let range = range_cursor(copy,b"seg/02",b"seg/04") catch { _ => { assert false; return } }
+  assert (try next(copy,mut range,mut key,mut value)) is .Ok(.Some((6,3)))
+  assert key[0..6] == b"seg/02"
+  assert (try next(copy,mut range,mut key,mut value)) is .Ok(.Some((6,5)))
+  assert key[0..6] == b"seg/03"
+  assert (try next(copy,mut range,mut key,mut value)) is .Ok(.None)
+  assert (try range_cursor(copy,b"z",b"a")).is_err()
+  assert (try close(move copy)).is_ok()
+  let unchanged = verify(backup)?
+  assert unchanged.bytes == a.bytes
+  assert (try restore(backup,restored)).is_err()
+ }
+}

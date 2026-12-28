@@ -1,5 +1,13 @@
 # Blood-storage
 
+## 2.0.0
+
+Breaking: use `blood_storage_ext` from `packages/storage_ext` and the renamed optional adapters. The project directory is `blood-storage-ext`.
+
+Update path dependencies and imports. Existing BST1 files need no conversion. Keep format changes separate from the package rename. Reconcile visible but unsynced publications before retrying.
+
+See [feature contracts and migration](docs/features.md) for the new boundaries.
+
 ## 1.3.0
 
 Separate structural verification from capacity-aware read-only replay.

@@ -1,0 +1,21 @@
+namespace blood_storage_ext
+
+test "backup publication resolves names relative to the directory descriptor" {
+ provide { Native } {
+  let db = create(c"/tmp/blood-storage-ext-publish-source.log")?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(c"/tmp/blood-storage-ext-publish-source.log") }
+  defer { let _ = try remove(c"/tmp/blood-storage-ext-publish-temp.log") }
+  defer { let _ = try remove(c"/tmp/blood-storage-ext-publish-dest.log") }
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  commit(mut db,b)?
+  let dir = Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = Native.close(3,dir) }
+  publish_backup(db,c"blood-storage-ext-publish-temp.log",c"blood-storage-ext-publish-dest.log",dir)?
+  let fd = Native.open(257,dir.to_i64(),c"blood-storage-ext-publish-dest.log",0x80000,0).to_i32()
+  assert fd >= 0
+  defer { let _ = Native.close(3,fd) }
+ }
+}

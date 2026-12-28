@@ -1,8 +1,8 @@
 Package {
- name: "blood_storage_runtime", version: "1.3.0"
+ name: "blood_storage_ext_runtime", version: "2.0.0"
  caps: [.Scheduler], ffi: Ffi {}
  deps: [
-  Dep { name: "blood_storage", source: .Path { path: "../../packages/storage" }, allow_ffi: true },
+  Dep { name: "blood_storage_ext", source: .Path { path: "../../packages/storage_ext" }, allow_ffi: true },
   Dep { name: "brt_blocking", caps: [.Scheduler], source: .Path { path: "../../../blood-runtime/packages/blocking" }, allow_ffi: true }
  ]
 }

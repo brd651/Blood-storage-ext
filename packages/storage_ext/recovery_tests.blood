@@ -1,0 +1,86 @@
+namespace blood_storage_ext
+
+test "recovery truncates incomplete frames and preserves committed batches" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-torn-fixture.log"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  let b = Batch.new()
+  assert b.put(b"left",b"one")
+  assert b.put(b"right",b"two")
+  assert (try commit(mut db,b)).is_ok()
+  let end = db.end
+  close(move db)?
+  let fd = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd >= 0
+  // A valid header with an incomplete payload models a torn append.
+  let header = [0u8;16]
+  std.bytes.store_u32_le_slice(mut header,0,0x31545342)
+  std.bytes.store_u32_le_slice(mut header,4,32)
+  std.bytes.store_u32_le_slice(mut header,8,2)
+  assert write_exact(fd,end,header)
+  assert write_exact(fd,end+16,[1u8,2,3])
+  assert Native.sync(74,fd) == 0
+  assert Native.close(3,fd) == 0
+  let recovered = open(path)?
+  let value = [0u8;8]
+  let stats = recovery_stats(recovered)
+  assert stats.frames == 1 && stats.valid_bytes == end && stats.recovered_tail
+  assert recovered.end == end
+  assert (try get(recovered,b"left",mut value)) is .Ok(.Some(3))
+  assert value[0..3] == b"one"
+  assert (try get(recovered,b"right",mut value)) is .Ok(.Some(3))
+  assert value[0..3] == b"two"
+  close(move recovered)?
+  let probe = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert probe >= 0
+  let tail = [0u8;1]
+  let n = read_up_to(probe,end,mut tail)
+  assert Native.close(3,probe) == 0
+  assert n == 0
+ }
+}
+
+test "complete corrupt frame is rejected without truncation" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-corrupt-fixture.log"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  assert (try commit(mut db,b)).is_ok()
+  close(move db)?
+  let fd = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd >= 0
+  assert write_exact(fd,16,[0u8])
+  assert Native.sync(74,fd) == 0
+  assert Native.close(3,fd) == 0
+  match try open(path) {
+   .Ok(unexpected) => { let _ = try close(move unexpected); assert false },
+   .Err(.Corrupt) => (),
+   .Err(_) => assert false,
+  }
+  let fd2 = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd2 >= 0
+  let byte = [0u8;1]
+  let n = read_up_to(fd2,16,mut byte)
+  assert Native.close(3,fd2) == 0
+  assert n == 1
+ }
+}
+
+test "recovery statistics describe opening and remain stable after commits" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-recovery-stats.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  let before = recovery_stats(db)
+  assert before.frames == 0 && before.valid_bytes == 0 && !before.recovered_tail
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  commit(mut db,b)?
+  let after = recovery_stats(db)
+  assert after.frames == 0 && after.valid_bytes == 0 && !after.recovered_tail
+ }
+}

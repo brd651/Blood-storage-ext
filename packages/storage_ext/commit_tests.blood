@@ -1,0 +1,53 @@
+namespace blood_storage_ext
+
+test "every interrupted append boundary preserves complete batches" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-fault-test.log"
+  for cut in 0u64..36u64 {
+   let db = create(path)?
+   let initial = Batch.new()
+   assert initial.put(b"old",b"safe")
+   assert (try commit(mut db,initial)).is_ok()
+   let next = Batch.new()
+   assert next.put(b"a",b"1")
+   assert next.put(b"b",b"2")
+   assert (try commit_at_fault(mut db,next,cut,false)) is .Err(Error.Uncertain)
+   assert (try close(move db)).is_ok()
+   let reopened = open(path)?
+   let value = [0u8;16]
+   assert (try get(reopened,b"old",mut value)) is .Ok(.Some(4))
+   assert (try get(reopened,b"a",mut value)) is .Ok(.None)
+   assert (try get(reopened,b"b",mut value)) is .Ok(.None)
+   assert (try close(move reopened)).is_ok()
+   assert (try remove(path)).is_ok()
+  }
+  let db = create(path)?
+  let b = Batch.new()
+  assert b.put(b"a",b"1")
+  assert (try commit_at_fault(mut db,b,100,true)) is .Err(Error.Uncertain)
+  assert (try close(move db)).is_ok()
+  let reopened = open(path)?
+  let value = [0u8;16]
+  assert (try get(reopened,b"a",mut value)) is .Ok(.Some(1))
+  assert (try close(move reopened)).is_ok()
+  assert (try remove(path)).is_ok()
+ }
+}
+
+test "write failure reports an uncertain commit and poisons the handle" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-write-failure.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  let readonly = Native.open(257,-100,path,0x80000,0).to_i32()
+  assert readonly >= 0
+  let old = db.fd
+  db.fd = readonly
+  let _ = Native.close(3,old)
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  assert (try commit(mut db,b)) is .Err(Error.Uncertain)
+  assert (try commit(mut db,b)) is .Err(Error.Poisoned)
+ }
+}

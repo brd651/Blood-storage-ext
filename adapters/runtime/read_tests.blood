@@ -1,0 +1,29 @@
+namespace blood_storage_ext_runtime
+
+test "worker reads the value visible before a later overwrite" {
+ provide { blood_storage_ext.Native, brt_blocking.Native, std.Unsafe, std.sys.Threads.Live } {
+  let store = blood_storage_ext.create(c"worker-snapshot-test.db")?
+  defer { let _ = try blood_storage_ext.remove(c"worker-snapshot-test.db") }
+  defer { let _ = try blood_storage_ext.close(move store) }
+  let pool = brt_blocking.Pool.open(1,2)?
+  defer brt_blocking.Pool.close(move pool)
+  let client = pool.client()
+  defer brt_blocking.Client.release(move client)
+  let first = blood_storage_ext.Batch.new()
+  assert first.put(b"key",b"initial")
+  blood_storage_ext.commit(mut store,first)?
+  assert submit(client,store,b"missing")?.is_none()
+  let .Some(pending) = submit(client,store,b"key")? else { assert false; return }
+  let update = blood_storage_ext.Batch.new()
+  assert update.put(b"key",b"new")
+  blood_storage_ext.commit(mut store,update)?
+  let deadline = std.perf.now_ns()+3000000000
+  while std.perf.now_ns() < deadline {
+   if client.take() is .Some(result) {
+    assert pending.matches(result) && std.bytes.eq(result.data.view_of(),b"initial")
+    return
+   }
+  }
+  assert false
+ }
+}

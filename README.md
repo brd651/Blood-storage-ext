@@ -1,14 +1,10 @@
-# Blood storage 1.3.0
+# Blood-storage-ext
 
-Separate structural verification from capacity-aware read-only replay.
-Add `open_readonly`, directory-relative restore with no replacement and
-directory sync, mixed workload and recovery tools. Fix ticket selection
-at the unsigned generation limit.
+**BST1 storage and recovery** for Linux x86-64 with Blood 0.0.25.
 
-Existing BST1 files retain their format. Use `replay_check` before relying
-on a backup. Treat `PublishedUnsynced` as a visible result with uncertain
-durability and reconcile before retrying. Follow the
-[qualification procedure](docs/qualification.md) for deployment testing.
+Use Blood’s [kv](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/kv) or [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/bsqlite) for a new general database. This extension preserves the BST1 single-file format, replay rules, publication guarantees and coordination expected by existing applications.
+
+Start with the [example](examples/storage/main.blood) or the [feature contracts and migration guide](docs/features.md). The 2.0 namespace is `blood_storage_ext`.
 
 [Release changes](CHANGELOG.md) · [Verification and rollback](docs/release.md) · [Reporting issues](SECURITY.md)
 
@@ -116,7 +112,7 @@ The `recovery_stats` function reports the frames and valid bytes replayed when t
 
 ## Optional worker reads
 
-Add [blood_storage_runtime](adapters/runtime/) to a workspace containing
+Add [blood_storage_ext_runtime](adapters/runtime/) to a workspace containing
 Blood-runtime 1.15.0 with the scheduler grant. Call `submit` with a
 `brt_blocking.Client`, a store and a key. A missing key returns None.
 Use the returned ticket to route completions, then check
@@ -136,7 +132,7 @@ writer. `replace_compacted` checks that size against available space before
 writing. The check does not reserve space. Use `create_at` with a trusted
 parent directory descriptor to sync a newly created directory entry.
 
-The optional `blood_storage_runtime` adapter provides `WriterQueue.new`,
+The optional `blood_storage_ext_runtime` adapter provides `WriterQueue.new`,
 `submit_commit`, `submit_replace`, `dispatch`, `finish`, `take`,
 `cancel_wait`, `stop` and `drained`. Serialize access to the queue through
 one coordinator. Send each dispatched command to the single worker owning the
@@ -156,7 +152,7 @@ published file and directory durability.
 
 ## Release checks
 
-Run `make qualify` to build and check the 1.3.0 artifacts. See the
+Run `make qualify` to build and check the 2.0.0 artifacts. See the
 [compatibility and validation notes](docs/validation.md) for migration,
 optional test dependencies and known limits. The
-[API snapshot](docs/api-1.3.txt) records the package grants and declarations.
+[API snapshot](docs/api-2.0.txt) records the package grants and declarations.

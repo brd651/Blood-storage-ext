@@ -9,7 +9,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = Path(os.environ.get("RUNTIME", ROOT.parent / "blood-runtime")).resolve()
 LIB = "storage"
-MEMBERS = [f"blood-{LIB}/packages/{LIB}", f"blood-{LIB}/adapters/runtime"]
+MEMBERS = [f"blood-{LIB}-ext/packages/{LIB}_ext", f"blood-{LIB}-ext/adapters/runtime"]
 with tempfile.TemporaryDirectory() as directory:
     checkout = Path(directory)
     for member in MEMBERS:

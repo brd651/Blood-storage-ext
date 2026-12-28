@@ -15,7 +15,7 @@ import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = ROOT / "docs/api-1.3.txt"
+BASELINE = ROOT / "docs/api-2.0.txt"
 VERSION = (ROOT / "VERSION").read_text().strip()
 
 
@@ -62,13 +62,15 @@ def declarations():
         raise SystemExit("Expected Blood " + pin)
     path, = (ROOT / "packages").glob("*/package.blood")
     text = normalize(path.read_text())
-    name = re.search(r'name:\s*"(blood_[a-z]+)"', text)[1]
+    name = re.search(r'name:\s*"(blood_[a-z]+_ext)"', text)[1]
     if re.search(r'version:\s*"([^"]+)"', text)[1] != VERSION:
         raise SystemExit("VERSION differs from package.blood")
     manifest = re.sub(r'version:\s*"[^"]+"', 'version: "*"', text)
-    expected = {path.parent.relative_to(ROOT).as_posix()}
+    package_dir = path.parent.relative_to(ROOT).as_posix()
     sigs = blood("map", "--sig", "--in", "packages", "--limit", "5000")["sigs"]
-    if len(sigs) >= 5000 or {s["module"] for s in sigs} != expected:
+    modules = {s["module"] for s in sigs}
+    if len(sigs) >= 5000 or package_dir not in modules or any(
+            module != package_dir and not module.startswith(package_dir + "/") for module in modules):
         sys.exit("Incomplete Blood API index")
     # map exposes function effects, ownership, generics and derived impls.
     # Use show for enum variants, fields, constants and service bindings.
@@ -91,7 +93,7 @@ def adapter_api():
         if not version or version[1] != VERSION:
             sys.exit(f"Version mismatch in {prefix}")
         lines.append(prefix + " | " + re.sub(r'version:\s*"[^"]+"', 'version: "*"', text))
-        for source in sorted(manifest.parent.glob("*.blood")):
+        for source in sorted(manifest.parent.rglob("*.blood")):
             if source == manifest or source.name.endswith("_tests.blood"):
                 continue
             text = re.sub(r"//[^\n]*", "", source.read_text())
@@ -123,6 +125,8 @@ def adapter_api():
 def sources():
     files = {}
     names = [".gitignore", "VERSION", "workspace.blood", "Makefile"]
+    if (ROOT / "package.lock").is_file():
+        names.append("package.lock")
     for glob in ("*.md", "*LICENSE*", "packages/**/*", "examples/**/*", "tests/**/*",
                  ".github/workflows/*", "integration/**/*", "docs/**/*", "tools/**/*", "fixtures/**/*", "adapters/**/*"):
         names.extend(p.relative_to(ROOT).as_posix() for p in ROOT.glob(glob) if p.is_file())

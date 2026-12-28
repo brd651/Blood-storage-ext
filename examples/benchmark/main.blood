@@ -1,59 +1,59 @@
 namespace storage_benchmark
 // Run in an empty temporary directory. Measures local durable batch commits.
 pub fn main() -> u8 {
- provide { blood_storage.Native, std.os.Libc, std.sys.Env.Snapshot } {
-  let db = blood_storage.create(c"benchmark.log") catch { _ => return 1 }
-  defer { let _ = try blood_storage.close(move db) }
-  defer { let _ = try blood_storage.remove(c"benchmark.log") }
+ provide { blood_storage_ext.Native, std.os.Libc, std.sys.Env.Snapshot } {
+  let .Ok(db) = try blood_storage_ext.create(c"benchmark.log") else { return 1 }
+  defer { let _ = try blood_storage_ext.close(move db) }
+  defer { let _ = try blood_storage_ext.remove(c"benchmark.log") }
   let start = std.perf.now_ns()
   for _ in 0u64..1000u64 {
-   let batch = blood_storage.Batch.new()
+   let batch = blood_storage_ext.Batch.new()
    if !batch.put(b"key",b"value") { return 2 }
-   if (try blood_storage.commit(mut db,batch)).is_err() { return 3 }
+   if (try blood_storage_ext.commit(mut db,batch)).is_err() { return 3 }
   }
   let elapsed = std.perf.now_ns()-start
   let grouped = std.perf.now_ns()
   for _ in 0u64..125u64 {
-   let batch = blood_storage.Batch.new()
+   let batch = blood_storage_ext.Batch.new()
    for _ in 0u64..8u64 { if !batch.put(b"key",b"value") { return 12 } }
-   if (try blood_storage.commit(mut db,batch)).is_err() { return 13 }
+   if (try blood_storage_ext.commit(mut db,batch)).is_err() { return 13 }
   }
   let grouped_ns = std.perf.now_ns()-grouped
-  std.os.print("batches=125 writes_per_batch=8 elapsed_ns=${grouped_ns}\n") catch { _ => return 14 }
-  let key = blood_storage.read_key(b"key") catch { _ => return 6 }
+  if (try std.os.print("batches=125 writes_per_batch=8 elapsed_ns=${grouped_ns}\n")).is_err() { return 14 }
+  let .Ok(key) = try blood_storage_ext.read_key(b"key") else { return 6 }
   let output = [0u8;64]
   let single_start = std.perf.now_ns()
   for _ in 0u64..1000u64 {
-   if (try blood_storage.get(db,b"key",mut output)).is_err() { return 7 }
+   if (try blood_storage_ext.get(db,b"key",mut output)).is_err() { return 7 }
   }
   let single_ns = std.perf.now_ns()-single_start
   let batch_start = std.perf.now_ns()
   for _ in 0u64..125u64 {
-   if (try blood_storage.get_many(db,[key,key,key,key,key,key,key,key],mut output)).is_err() { return 8 }
+   if (try blood_storage_ext.get_many(db,[key,key,key,key,key,key,key,key],mut output)).is_err() { return 8 }
   }
   let batch_ns = std.perf.now_ns()-batch_start
-  std.os.print("single_reads_ns=${single_ns} batch_reads_ns=${batch_ns}\n") catch { _ => return 9 }
-  std.os.print("commits=1000 elapsed_ns=${elapsed}\n") catch { _ => return 5 }
+  if (try std.os.print("single_reads_ns=${single_ns} batch_reads_ns=${batch_ns}\n")).is_err() { return 9 }
+  if (try std.os.print("commits=1000 elapsed_ns=${elapsed}\n")).is_err() { return 5 }
   // Ascending distinct keys. Time exactly 1,024 indexed reads at each size.
   let inserted = 0u64
   for size in [64u64,1024u64,4096u64] {
    while inserted < size {
-    let batch = blood_storage.Batch.new()
+    let batch = blood_storage_ext.Batch.new()
     for _ in 0u64..64u64 {
      let k = [(inserted >> 8).to_u8(),(inserted & 255).to_u8()]
      if !batch.put(k,b"value") { return 15 }
      inserted += 1
     }
-    if (try blood_storage.commit(mut db,batch)).is_err() { return 16 }
+    if (try blood_storage_ext.commit(mut db,batch)).is_err() { return 16 }
    }
    let t = std.perf.now_ns()
    for i in 0u64..1024u64 {
     let idx = (i*337)%size
     let k = [(idx >> 8).to_u8(),(idx & 255).to_u8()]
-    if !((try blood_storage.get(db,k,mut output)) is .Ok(.Some(5))) { return 17 }
+    if !((try blood_storage_ext.get(db,k,mut output)) is .Ok(.Some(5))) { return 17 }
    }
    let ns = std.perf.now_ns()-t
-   std.os.print("distinct_binary_keys=${size} reads=1024 elapsed_ns=${ns}\n") catch { _ => return 18 }
+   if (try std.os.print("distinct_binary_keys=${size} reads=1024 elapsed_ns=${ns}\n")).is_err() { return 18 }
   }
   0
  }

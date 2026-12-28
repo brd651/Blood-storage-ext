@@ -3,11 +3,11 @@ namespace storage_offline_pilot
 // Opt-in exercise. Read first.pcap and second.pcap without modifying them.
 // Run in an empty disposable directory containing copies or read-only links
 // to the two saved classic PCAP files. Output names are exclusive.
-priv fn read_at(fd: i32, offset: u64, mut data: [u8]) -> bool needs { blood_storage.Native } {
+priv fn read_at(fd: i32, offset: u64, mut data: [u8]) -> bool needs { blood_storage_ext.Native } {
  let at = 0u64
  let size = data.len()
  while at < data.len() {
-  let n = blood_storage.Native.read(17,fd,mut data[at..size],size-at,(offset+at).to_i64())
+  let n = blood_storage_ext.Native.read(17,fd,mut data[at..size],size-at,(offset+at).to_i64())
   if n == -4 { continue }
   if n <= 0 { return false }
   at += n.to_u64()
@@ -28,11 +28,11 @@ priv fn key_for(id: u8, row: u64) -> [u8;9] {
  for i in 0u64..8u64 { key[i+1] = ((row >> ((7-i)*8)) & 255).to_u8() }
  key
 }
-priv fn scan(mut store: blood_storage.Store, path: std.ffi.CStr, id: u8, compare: bool)
- -> bool needs { blood_storage.Native } {
- let fd = blood_storage.Native.open(257,-100,path,0x80000,0).to_i32()
+priv fn scan(mut store: blood_storage_ext.Store, path: std.ffi.CStr, id: u8, compare: bool)
+ -> bool needs { blood_storage_ext.Native } {
+ let fd = blood_storage_ext.Native.open(257,-100,path,0x80000,0).to_i32()
  if fd < 0 { return false }
- defer { let _ = blood_storage.Native.close(3,fd) }
+ defer { let _ = blood_storage_ext.Native.close(3,fd) }
  let global = [0u8;24]
  if !read_at(fd,0,mut global) { return false }
  let magic = word(global,0,true)
@@ -47,9 +47,9 @@ priv fn scan(mut store: blood_storage.Store, path: std.ffi.CStr, id: u8, compare
  } else {
   if global[4] != 0 || global[5] != 2 || global[6] != 0 || global[7] != 4 { return false }
  }
- let it = blood_storage.cursor(store)
+ let it = blood_storage_ext.cursor(store)
  if compare {
-  let range = try blood_storage.range_cursor(store,key_for(id,0),key_for(id+1,0))
+  let range = try blood_storage_ext.range_cursor(store,key_for(id,0),key_for(id+1,0))
   if range is .Err(_) { return false }
   if range is .Ok(r) { it = r }
  }
@@ -61,7 +61,7 @@ priv fn scan(mut store: blood_storage.Store, path: std.ffi.CStr, id: u8, compare
  loop {
   // Distinguish clean EOF from a truncated header using the first byte.
   let first = [0u8;1]
-  let n = blood_storage.Native.read(17,fd,mut first,1,offset.to_i64())
+  let n = blood_storage_ext.Native.read(17,fd,mut first,1,offset.to_i64())
   if n == -4 { continue }
   if n < 0 { return false }
   if n == 0 { break }
@@ -77,42 +77,42 @@ priv fn scan(mut store: blood_storage.Store, path: std.ffi.CStr, id: u8, compare
   }
   let key = key_for(id,row)
   if compare {
-   let got = try blood_storage.next(store,mut it,mut key_out,mut value)
+   let got = try blood_storage_ext.next(store,mut it,mut key_out,mut value)
    if !(got is .Ok(.Some((9,16)))) || !std.bytes.eq(key_out[0..9],key) ||
     !std.bytes.eq(value[0..16],header) { return false }
   } else {
-   let batch = blood_storage.Batch.new()
-   if !batch.put(key,header) || (try blood_storage.commit(mut store,batch)).is_err() { return false }
+   let batch = blood_storage_ext.Batch.new()
+   if !batch.put(key,header) || (try blood_storage_ext.commit(mut store,batch)).is_err() { return false }
   }
   offset += 16+captured
   row += 1
  }
- if compare && !((try blood_storage.next(store,mut it,mut key_out,mut value)) is .Ok(.None)) { return false }
+ if compare && !((try blood_storage_ext.next(store,mut it,mut key_out,mut value)) is .Ok(.None)) { return false }
  true
 }
-priv fn compare_all(mut store: blood_storage.Store) -> bool needs { blood_storage.Native } {
+priv fn compare_all(mut store: blood_storage_ext.Store) -> bool needs { blood_storage_ext.Native } {
  scan(mut store,c"first.pcap",0,true) && scan(mut store,c"second.pcap",1,true)
 }
 pub fn main() -> u8 {
- provide { blood_storage.Native, std.os.Libc, std.sys.Env.Snapshot } {
+ provide { blood_storage_ext.Native, std.os.Libc, std.sys.Env.Snapshot } {
   {
-   let db = blood_storage.create(c"pilot-index.log") catch { _ => return 1 }
-   defer { let _ = try blood_storage.close(move db) }
+   let .Ok(db) = try blood_storage_ext.create(c"pilot-index.log") else { return 1 }
+   defer { let _ = try blood_storage_ext.close(move db) }
    if !scan(mut db,c"first.pcap",0,false) || !scan(mut db,c"second.pcap",1,false) || !compare_all(mut db) { return 2 }
-   if (try blood_storage.checkpoint(db,c"pilot-checkpoint.log")).is_err() { return 3 }
+   if (try blood_storage_ext.checkpoint(db,c"pilot-checkpoint.log")).is_err() { return 3 }
   }
   {
-   let reopened = blood_storage.open(c"pilot-index.log") catch { _ => return 4 }
-   defer { let _ = try blood_storage.close(move reopened) }
+   let .Ok(reopened) = try blood_storage_ext.open(c"pilot-index.log") else { return 4 }
+   defer { let _ = try blood_storage_ext.close(move reopened) }
    if !compare_all(mut reopened) { return 5 }
   }
-  if (try blood_storage.restore(c"pilot-checkpoint.log",c"pilot-restored.log")).is_err() { return 6 }
+  if (try blood_storage_ext.restore(c"pilot-checkpoint.log",c"pilot-restored.log")).is_err() { return 6 }
   {
-   let restored = blood_storage.open(c"pilot-restored.log") catch { _ => return 7 }
-   defer { let _ = try blood_storage.close(move restored) }
+   let .Ok(restored) = try blood_storage_ext.open(c"pilot-restored.log") else { return 7 }
+   defer { let _ = try blood_storage_ext.close(move restored) }
    if !compare_all(mut restored) { return 8 }
   }
-  std.os.print("offline PCAP index, ordered ranges, checkpoint and restore verified\n") catch { _ => return 9 }
+  if (try std.os.print("offline PCAP index, ordered ranges, checkpoint and restore verified\n")).is_err() { return 9 }
   0
  }
 }

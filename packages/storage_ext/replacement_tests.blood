@@ -1,0 +1,57 @@
+namespace blood_storage_ext
+
+test "replacement failure distinguishes unpublished and unsynced publication" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-publish-fault.log"
+  let temp = c"/tmp/blood-storage-ext-publish-fault.tmp"
+  let dir = Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = Native.close(3,dir) }
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  defer { let _ = try remove(temp) }
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  assert (try commit(mut db,b)).is_ok()
+  // Absolute paths are accepted by Linux *at calls. Use this trusted
+  // directory descriptor for the synchronization fault boundary.
+  assert (try replace_at_fault(mut db,path,temp,dir,1)) is .Err(Error.Io)
+  assert (try remove(temp)).is_ok()
+  assert (try replace_at_fault(mut db,path,temp,dir,2)) is .Ok(.PublishedUnsynced)
+  let value = [0u8;16]
+  assert (try get(db,b"key",mut value)) is .Ok(.Some(5))
+  assert (try close(move db)).is_ok()
+  let reopened = open(path)?
+  assert (try get(reopened,b"key",mut value)) is .Ok(.Some(5))
+  assert (try close(move reopened)).is_ok()
+ }
+}
+
+test "atomic replacement retains writer lock and supports later commits" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-replace-test.log"
+  let tmp = c"/tmp/blood-storage-ext-replace-temp.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  defer { let _ = try remove(tmp) }
+  let b = Batch.new()
+  assert b.put(b"k",b"old")
+  commit(mut db,b)?
+  let b2 = Batch.new()
+  assert b2.put(b"k",b"new")
+  commit(mut db,b2)?
+  let dir = Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = Native.close(3,dir) }
+  assert available_bytes(dir)? > 0
+  let outcome = replace_compacted(mut db,c"blood-storage-ext-replace-test.log",c"blood-storage-ext-replace-temp.log",dir)?
+  assert outcome is .Synced
+  match try open(path) { .Err(_) => (), .Ok(unexpected) => { let _ = try close(move unexpected); assert false } }
+  let b3 = Batch.new()
+  assert b3.put(b"next",b"value")
+  commit(mut db,b3)?
+  let out = [0u8;8]
+  assert (try get(db,b"next",mut out)) is .Ok(.Some(5))
+ }
+}

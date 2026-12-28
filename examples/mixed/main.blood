@@ -28,7 +28,7 @@ priv fn percentile(hist: [u64], count: u64, percent: u64) -> u64 {
  }
  0
 }
-priv fn workload(mut db: blood_storage.Store, mode: u64) -> bool needs { blood_storage.Native, std.os.Libc, Usage } {
+priv fn workload(mut db: blood_storage_ext.Store, mode: u64) -> bool needs { blood_storage_ext.Native, std.os.Libc, Usage } {
  let expected: Vec<u64> = []
  for _ in 0u64..65536u64 { expected.push(0xffffffffffffffffu64) }
  let writes = [0u64;64]
@@ -37,7 +37,7 @@ priv fn workload(mut db: blood_storage.Store, mode: u64) -> bool needs { blood_s
  let commits = 0u64
  let queries = 0u64
  for group in 0u64..1024u64 {
-  let batch = blood_storage.Batch.new()
+  let batch = blood_storage_ext.Batch.new()
   for j in 0u64..64u64 {
    let serial = group*64+j
    let id = if mode == 0 { serial } else if mode == 1 { 65535-serial }
@@ -48,52 +48,52 @@ priv fn workload(mut db: blood_storage.Store, mode: u64) -> bool needs { blood_s
    logical += 12
   }
   let start = std.perf.now_ns()
-  if (try blood_storage.commit(mut db,batch)).is_err() { return false }
+  if (try blood_storage_ext.commit(mut db,batch)).is_err() { return false }
   bucket(mut writes,std.perf.now_ns()-start)
   commits += 1
   let out = [0u8;8]
   let id = (group*337)%65536
   let t = std.perf.now_ns()
-  let result = try blood_storage.get(db,key(id),mut out)
+  let result = try blood_storage_ext.get(db,key(id),mut out)
   bucket(mut reads,std.perf.now_ns()-t)
   if expected[id] == 0xffffffffffffffffu64 {
    if !(result is .Ok(.None)) { return false }
   } else if !(result is .Ok(.Some(8))) || !std.bytes.eq(out,value(expected[id])) { return false }
   queries += 1
  }
- let deletion = blood_storage.Batch.new()
+ let deletion = blood_storage_ext.Batch.new()
  for i in 0u64..64u64 {
   let id = (i*17)%1024
   if !deletion.delete(key(id)) { return false }
   expected[id] = 0xffffffffffffffffu64
   logical += 4
  }
- if (try blood_storage.commit(mut db,deletion)).is_err() { return false }
+ if (try blood_storage_ext.commit(mut db,deletion)).is_err() { return false }
  commits += 1
  let checkpoint_start = std.perf.now_ns()
- if (try blood_storage.checkpoint(db,c"mixed-snapshot.log")).is_err() { return false }
+ if (try blood_storage_ext.checkpoint(db,c"mixed-snapshot.log")).is_err() { return false }
  let checkpoint_ns = std.perf.now_ns()-checkpoint_start
- let snapshot = blood_storage.verify(c"mixed-snapshot.log") catch { _ => return false }
+ let .Ok(snapshot) = try blood_storage_ext.verify(c"mixed-snapshot.log") else { return false }
  {
-  let copy = blood_storage.open_readonly(c"mixed-snapshot.log") catch { _ => return false }
-  defer { let _ = try blood_storage.close(move copy) }
+  let .Ok(copy) = try blood_storage_ext.open_readonly(c"mixed-snapshot.log") else { return false }
+  defer { let _ = try blood_storage_ext.close(move copy) }
   for id in 0u64..65536u64 {
    let out = [0u8;8]
-   let got = try blood_storage.get(copy,key(id),mut out)
+   let got = try blood_storage_ext.get(copy,key(id),mut out)
    if expected[id] == 0xffffffffffffffffu64 {
     if !(got is .Ok(.None)) { return false }
    } else if !(got is .Ok(.Some(8))) || !std.bytes.eq(out,value(expected[id])) { return false }
   }
  }
- let size = blood_storage.log_bytes(db)
+ let size = blood_storage_ext.log_bytes(db)
  let usage = [0u8;144]
  if Usage.get(98,0,mut usage) != 0 { return false }
  let rss = 0u64
  for i in 0u64..8u64 { rss |= usage[32+i].to_u64()<<(8*i) }
- std.os.print("mode=${mode} logical_bytes=${logical} log_bytes=${size} syncs=${commits} snapshot_bytes=${snapshot.bytes} checkpoint_ns=${checkpoint_ns} maxrss_kib=${rss} commit_p50_ns_upper=${percentile(writes,1024,50)} commit_p99_ns_upper=${percentile(writes,1024,99)} read_p99_ns_upper=${percentile(reads,queries,99)}\n") catch { _ => return false }
+ if (try std.os.print("mode=${mode} logical_bytes=${logical} log_bytes=${size} syncs=${commits} snapshot_bytes=${snapshot.bytes} checkpoint_ns=${checkpoint_ns} maxrss_kib=${rss} commit_p50_ns_upper=${percentile(writes,1024,50)} commit_p99_ns_upper=${percentile(writes,1024,99)} read_p99_ns_upper=${percentile(reads,queries,99)}\n")).is_err() { return false }
  for id in 0u64..65536u64 {
   let out = [0u8;8]
-  let result = try blood_storage.get(db,key(id),mut out)
+  let result = try blood_storage_ext.get(db,key(id),mut out)
   if expected[id] == 0xffffffffffffffffu64 {
    if !(result is .Ok(.None)) { return false }
   } else if !(result is .Ok(.Some(8))) || !std.bytes.eq(out,value(expected[id])) { return false }
@@ -101,23 +101,23 @@ priv fn workload(mut db: blood_storage.Store, mode: u64) -> bool needs { blood_s
  true
 }
 pub fn main() -> u8 {
- provide { blood_storage.Native, std.os.Libc, std.sys.Env.Snapshot, Usage } {
+ provide { blood_storage_ext.Native, std.os.Libc, std.sys.Env.Snapshot, Usage } {
   for mode in 0u64..4u64 {
    {
-    let db = blood_storage.create(c"mixed-source.log") catch { _ => return 1 }
-    defer { let _ = try blood_storage.close(move db) }
+    let .Ok(db) = try blood_storage_ext.create(c"mixed-source.log") else { return 1 }
+    defer { let _ = try blood_storage_ext.close(move db) }
     if !workload(mut db,mode) { return 2 }
    }
    {
-    let db = blood_storage.open(c"mixed-snapshot.log") catch { _ => return 3 }
-    defer { let _ = try blood_storage.close(move db) }
-    let it = blood_storage.cursor(db)
+    let .Ok(db) = try blood_storage_ext.open(c"mixed-snapshot.log") else { return 3 }
+    defer { let _ = try blood_storage_ext.close(move db) }
+    let it = blood_storage_ext.cursor(db)
     let k = [0u8;128]
     let v = [0u8;4096]
     let previous = [0u8;4]
     let seen = 0u64
     loop {
-     let row = try blood_storage.next(db,mut it,mut k,mut v)
+     let row = try blood_storage_ext.next(db,mut it,mut k,mut v)
      if row is .Ok(.None) { break }
      if !(row is .Ok(.Some((4,8)))) { return 4 }
      if seen > 0 {
@@ -131,10 +131,10 @@ pub fn main() -> u8 {
      for i in 0u64..4u64 { previous[i] = k[i] }
      seen += 1
     }
-    if seen != blood_storage.count(db) { return 7 }
+    if seen != blood_storage_ext.count(db) { return 7 }
    }
-   if (try blood_storage.remove(c"mixed-source.log")).is_err() ||
-    (try blood_storage.remove(c"mixed-snapshot.log")).is_err() { return 8 }
+   if (try blood_storage_ext.remove(c"mixed-source.log")).is_err() ||
+    (try blood_storage_ext.remove(c"mixed-snapshot.log")).is_err() { return 8 }
   }
   0
  }

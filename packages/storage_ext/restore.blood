@@ -1,0 +1,59 @@
+namespace blood_storage_ext
+
+// Only the caller-controlled directory is trusted. Reject empty, dot, dot-dot,
+// slash-containing and overlong names before invoking any path operation.
+priv fn simple_name(name: std.ffi.CStr) -> bool needs { std.Unsafe } {
+ let base = name.as_ptr()
+ let first = std.ffi.Ptr.from_raw<u8>(base).read()
+ if first == 0 || first == 47 { return false }
+ for i in 1u64..256u64 {
+  let b = std.ffi.Ptr.from_raw<u8>(base+i).read()
+  if b == 47 { return false }
+  if b == 0 {
+   if first == 46 && i == 1 { return false }
+   if first == 46 && i == 2 && std.ffi.Ptr.from_raw<u8>(base+1).read() == 46 { return false }
+   return true
+  }
+ }
+ false
+}
+/// Restore to a new name in a trusted directory. The caller must exclusively
+/// control the directory and all three names. Existing names are never replaced.
+pub fn restore_publish(directory_fd: i32, source: std.ffi.CStr, temporary: std.ffi.CStr,
+ destination: std.ffi.CStr) needs { Native, std.Unsafe } fails { Error } {
+ restore_publish_fault(directory_fd,source,temporary,destination,0)?
+}
+priv fn restore_publish_fault(dir: i32, source: std.ffi.CStr, temporary: std.ffi.CStr,
+ destination: std.ffi.CStr, fault: u32) needs { Native, std.Unsafe } fails { Error } {
+ if dir < 0 || !simple_name(source) || !simple_name(temporary) || !simple_name(destination) { fail Error.Invalid }
+ let db = open_mode(dir,source,false,true)?
+ if fault == 1 { let _ = try close(move db); fail Error.Io }
+ let snapshot = try snapshot_injected(db,dir,temporary,0xffffffffffffffffu64,
+  if fault == 2 || fault == 3 { fault } else { 0 })
+ let source_closed = try close(move db)
+ let target = match snapshot {
+  .Ok(s) => s,
+  .Err(e) => { let _ = source_closed; fail e },
+ }
+ let closed = try close(move target)
+ if source_closed.is_err() || closed.is_err() {
+  let _ = Native.unlink(263,dir.to_i64(),temporary,0)
+  fail Error.Io
+ }
+ let checked = try replay_check_at(dir,temporary)
+ if !(checked is .Ok(ReplayCheck { status: .Complete, .. })) {
+  let _ = Native.unlink(263,dir.to_i64(),temporary,0)
+  fail Error.Corrupt
+ }
+ if fault == 4 || Native.rename(316,dir,temporary,dir,destination,1) != 0 {
+  let _ = Native.unlink(263,dir.to_i64(),temporary,0)
+  fail Error.Io
+ }
+ // Own a duplicate for the post-rename sync/close boundary. The caller's
+ // directory descriptor remains valid even when cleanup fails.
+ let publication_dir = Native.lock(32,dir,0).to_i32()
+ if publication_dir < 0 { fail Error.PublishedUnsynced }
+ let synced = fault != 5 && Native.sync(74,publication_dir) == 0
+ let closed = Native.close(3,publication_dir) == 0 && fault != 6
+ if !synced || !closed { fail Error.PublishedUnsynced }
+}

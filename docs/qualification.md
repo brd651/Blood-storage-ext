@@ -18,7 +18,7 @@ does not undo an active write.
 The `storage_qualification` example never controls power or accesses a device.
 Build it using the selected native compiler. Run `--prepare` from an empty,
 disposable directory on the target filesystem. It exclusively creates
-`blood-storage-qualification`, writes and syncs batches, replaces the log,
+`blood-storage-ext-qualification`, writes and syncs batches, replaces the log,
 and publishes a backup. It refuses an existing directory. Capture stdout
 through an independently durable logging system on a separate failure domain.
 Record the build identity, host, filesystem, mount options, device/controller

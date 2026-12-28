@@ -1,17 +1,17 @@
-namespace storage_demo
+namespace storage_ext_demo
 pub fn main() -> u8 {
- provide { blood_storage.Native } {
-  let path = c"/tmp/blood-storage-demo.log"
-  let db = blood_storage.create(path) catch { _ => return 1 }
-  defer { let _ = try blood_storage.remove(path) }
-  let batch = blood_storage.Batch.new()
-  if !batch.put(b"hello",b"world") { let _ = try blood_storage.close(move db); return 2 }
-  if (try blood_storage.commit(mut db,batch)).is_err() { let _ = try blood_storage.close(move db); return 3 }
-  if (try blood_storage.close(move db)).is_err() { return 4 }
-  let reopened = blood_storage.open(path) catch { _ => return 5 }
+ provide { blood_storage_ext.Native } {
+  let path = c"/tmp/blood-storage-ext-demo.log"
+  let .Ok(db) = try blood_storage_ext.create(path) else { return 1 }
+  defer { let _ = try blood_storage_ext.remove(path) }
+  let batch = blood_storage_ext.Batch.new()
+  if !batch.put(b"hello",b"world") { let _ = try blood_storage_ext.close(move db); return 2 }
+  if (try blood_storage_ext.commit(mut db,batch)).is_err() { let _ = try blood_storage_ext.close(move db); return 3 }
+  if (try blood_storage_ext.close(move db)).is_err() { return 4 }
+  let .Ok(reopened) = try blood_storage_ext.open(path) else { return 5 }
   let value = [0u8;16]
-  let found = try blood_storage.get(reopened,b"hello",mut value)
-  let closed = (try blood_storage.close(move reopened)).is_ok()
+  let found = try blood_storage_ext.get(reopened,b"hello",mut value)
+  let closed = (try blood_storage_ext.close(move reopened)).is_ok()
   match found {
    .Ok(.Some(5)) => { if !closed || value[0..5] != b"world" { return 6 } },
    _ => return 7,

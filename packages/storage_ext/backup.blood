@@ -1,0 +1,31 @@
+namespace blood_storage_ext
+
+/// Publish a snapshot to a separate backup path in the supplied directory.
+/// The caller owns directory_fd and must exclusively control both names.
+/// Never use this to replace the live source while it is open.
+pub fn publish_backup(db: Store, temporary: std.ffi.CStr, destination: std.ffi.CStr, directory_fd: i32)
+ needs { Native } fails { Error } {
+ if directory_fd < 0 { fail Error.Invalid }
+ let target = snapshot_at(db,directory_fd,temporary)?
+ // Keep the snapshot locked through rename and directory sync.
+ let renamed = Native.rename(316,directory_fd,temporary,directory_fd,destination,1) == 0
+ let synced = if renamed { Native.sync(74,directory_fd) == 0 } else { false }
+ let closed = (try close(move target)).is_ok()
+ if !renamed { fail Error.Io }
+ if !synced || !closed { fail Error.PublishedUnsynced }
+}
+
+/// Compaction writes only current values to a new exclusive file.
+pub fn compact(db: Store, destination: std.ffi.CStr) needs { Native } fails { Error } {
+ checkpoint(db,destination)?
+}
+/// Restore a verified backup to a new exclusive file.
+pub fn restore(source: std.ffi.CStr, destination: std.ffi.CStr) needs { Native } fails { Error } {
+ let check = verify(source)?
+ if check.incomplete_tail { fail Error.Corrupt }
+ let db = open_mode(-100,source,false,true)?
+ let result = try checkpoint(db,destination)
+ let closed = try close(move db)
+ result?
+ closed?
+}

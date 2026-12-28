@@ -1,0 +1,59 @@
+namespace blood_storage_ext
+
+/// Read-only validation never truncates or repairs the source.
+pub struct Verification { pub frames: u64, pub bytes: u64, pub incomplete_tail: bool }
+pub fn verify(path: std.ffi.CStr) -> Verification needs { Native } fails { Error } {
+ let fd = Native.open(257,-100,path,0x80000,0).to_i32()
+ if fd < 0 { fail Error.Io }
+ defer { let _ = Native.close(3,fd) }
+ let result = Verification { frames: 0, bytes: 0, incomplete_tail: false }
+ let payload = [0u8;16384]
+ loop {
+  let frame = scan_frame(fd,result.bytes,mut payload)?
+  if frame is .End { return result }
+  if frame is .Torn { result.incomplete_tail = true; return result }
+  let .Data { len, count: _ } = frame else { fail Error.Corrupt }
+  result.bytes += 16+len
+  result.frames += 1
+ }
+ result
+}
+
+/// A read-only replay check includes ordered live-key capacity. A complete
+/// result means the file was structurally valid and replayable at this version.
+pub enum ReplayStatus { Complete, Torn, Corrupt, Capacity, Io }
+pub struct ReplayCheck {
+ pub status: ReplayStatus, pub frames: u64, pub valid_bytes: u64,
+ pub failing_offset: u64, pub live_keys: u64
+}
+pub fn replay_check(path: std.ffi.CStr) -> ReplayCheck needs { Native } fails { Error } {
+ replay_check_at(-100,path)?
+}
+priv fn replay_check_at(dir: i32, path: std.ffi.CStr) -> ReplayCheck needs { Native } fails { Error } {
+ let fd = Native.open(257,dir.to_i64(),path,0x80000,0).to_i32()
+ if fd < 0 { fail Error.Io }
+ if Native.lock(73,fd,5) != 0 { let _ = Native.close(3,fd); fail Error.Busy }
+ let db = Store { fd, end: 0, entries: [], index: [], owner: std.sync.next_unique_id(),
+  generation: 0, recovery: RecoveryStats { frames: 0, valid_bytes: 0, recovered_tail: false }, poisoned: false, readonly: true }
+ defer { let _ = try close(move db) }
+ let result = ReplayCheck { status: .Complete, frames: 0, valid_bytes: 0, failing_offset: 0, live_keys: 0 }
+ let payload = [0u8;16384]
+ loop {
+  result.failing_offset = db.end
+  let frame = match try scan_frame(fd,db.end,mut payload) {
+   .Ok(f) => f,
+   .Err(Error.Corrupt) => { result.status = .Corrupt; return result },
+   .Err(_) => { result.status = .Io; return result },
+  }
+  if frame is .End { return result }
+  if frame is .Torn { result.status = .Torn; return result }
+  let .Data { len, count } = frame else { result.status = .Corrupt; return result }
+  if !fits(db,payload[0..len],count) { result.status = .Capacity; return result }
+  apply(mut db,payload[0..len],count,db.end+16)
+  db.end += 16+len
+  result.frames += 1
+  result.valid_bytes = db.end
+  result.live_keys = db.index.len()
+ }
+ result
+}

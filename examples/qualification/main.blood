@@ -7,38 +7,38 @@ extern service Paths {
  fn path(n: i64, path: std.ffi.CStr, arg: i64) -> i64 = "syscall"
 }
 priv fn key(n: u64) -> [u8;2] { [(n>>8).to_u8(),(n&255).to_u8()] }
-priv fn prepare() -> u8 needs { blood_storage.Native, std.os.Libc, Paths } {
- let parent = blood_storage.Native.open(257,-100,c".",0x90000,0).to_i32()
+priv fn prepare() -> u8 needs { blood_storage_ext.Native, std.os.Libc, Paths } {
+ let parent = blood_storage_ext.Native.open(257,-100,c".",0x90000,0).to_i32()
  if parent < 0 { return 23 }
- defer { let _ = blood_storage.Native.close(3,parent) }
- if Paths.path(83,c"blood-storage-qualification",448) != 0 { return 1 }
- if blood_storage.Native.sync(74,parent) != 0 { return 24 }
- if Paths.path(80,c"blood-storage-qualification",0) != 0 { return 2 }
- let dir = blood_storage.Native.open(257,-100,c".",0x90000,0).to_i32()
+ defer { let _ = blood_storage_ext.Native.close(3,parent) }
+ if Paths.path(83,c"blood-storage-ext-qualification",448) != 0 { return 1 }
+ if blood_storage_ext.Native.sync(74,parent) != 0 { return 24 }
+ if Paths.path(80,c"blood-storage-ext-qualification",0) != 0 { return 2 }
+ let dir = blood_storage_ext.Native.open(257,-100,c".",0x90000,0).to_i32()
  if dir < 0 { return 3 }
- defer { let _ = blood_storage.Native.close(3,dir) }
- let db = blood_storage.create_at(dir,c"data.log") catch { _ => return 4 }
- defer { let _ = try blood_storage.close(move db) }
+ defer { let _ = blood_storage_ext.Native.close(3,dir) }
+ let .Ok(db) = try blood_storage_ext.create_at(dir,c"data.log") else { return 4 }
+ defer { let _ = try blood_storage_ext.close(move db) }
  for i in 0u64..64u64 {
-  let batch = blood_storage.Batch.new()
+  let batch = blood_storage_ext.Batch.new()
   let k = key(i)
-  if !batch.put(k,k) || (try blood_storage.commit(mut db,batch)).is_err() { return 5 }
-  std.os.print("ACK ${i}\n") catch { _ => return 6 }
+  if !batch.put(k,k) || (try blood_storage_ext.commit(mut db,batch)).is_err() { return 5 }
+  if (try std.os.print("ACK ${i}\n")).is_err() { return 6 }
  }
- if !((try blood_storage.replace_compacted(mut db,c"data.log",c"replace.tmp",dir)) is .Ok(.Synced)) { return 7 }
- std.os.print("PUB replacement\n") catch { _ => return 8 }
- if (try blood_storage.publish_backup(db,c"backup.tmp",c"backup.log",dir)).is_err() { return 9 }
- std.os.print("PUB backup\n") catch { _ => return 10 }
+ if !((try blood_storage_ext.replace_compacted(mut db,c"data.log",c"replace.tmp",dir)) is .Ok(.Synced)) { return 7 }
+ if (try std.os.print("PUB replacement\n")).is_err() { return 8 }
+ if (try blood_storage_ext.publish_backup(db,c"backup.tmp",c"backup.log",dir)).is_err() { return 9 }
+ if (try std.os.print("PUB backup\n")).is_err() { return 10 }
  0
 }
 // The operator supplies acknowledged.txt from an independently persisted
 // capture of ACK lines. Require a contiguous prefix, with no duplicates.
-priv fn ack_count() -> u64 needs { blood_storage.Native } {
- let fd = blood_storage.Native.open(257,-100,c"acknowledged.txt",0x80000,0).to_i32()
+priv fn ack_count() -> u64 needs { blood_storage_ext.Native } {
+ let fd = blood_storage_ext.Native.open(257,-100,c"acknowledged.txt",0x80000,0).to_i32()
  if fd < 0 { return 0xffffffffffffffffu64 }
- defer { let _ = blood_storage.Native.close(3,fd) }
+ defer { let _ = blood_storage_ext.Native.close(3,fd) }
  let bytes = [0u8;1024]
- let n = blood_storage.Native.read(17,fd,mut bytes,1024,0)
+ let n = blood_storage_ext.Native.read(17,fd,mut bytes,1024,0)
  if n < 0 || n == 1024 { return 0xffffffffffffffffu64 }
  let pos = 0u64
  let count = 0u64
@@ -62,46 +62,46 @@ priv fn ack_count() -> u64 needs { blood_storage.Native } {
  }
  count
 }
-priv fn published_count() -> u64 needs { blood_storage.Native } {
- let fd = blood_storage.Native.open(257,-100,c"published.txt",0x80000,0).to_i32()
+priv fn published_count() -> u64 needs { blood_storage_ext.Native } {
+ let fd = blood_storage_ext.Native.open(257,-100,c"published.txt",0x80000,0).to_i32()
  if fd < 0 { return 3 }
- defer { let _ = blood_storage.Native.close(3,fd) }
+ defer { let _ = blood_storage_ext.Native.close(3,fd) }
  let bytes = [0u8;64]
- let n = blood_storage.Native.read(17,fd,mut bytes,64,0)
+ let n = blood_storage_ext.Native.read(17,fd,mut bytes,64,0)
  if n == 0 { return 0 }
  if n == 16 && std.bytes.eq(bytes[0..16],b"PUB replacement\n") { return 1 }
  if n == 27 && std.bytes.eq(bytes[0..27],b"PUB replacement\nPUB backup\n") { return 2 }
  3
 }
-priv fn reconcile() -> u8 needs { blood_storage.Native, std.os.Libc, Paths } {
- if Paths.path(80,c"blood-storage-qualification",0) != 0 { return 11 }
+priv fn reconcile() -> u8 needs { blood_storage_ext.Native, std.os.Libc, Paths } {
+ if Paths.path(80,c"blood-storage-ext-qualification",0) != 0 { return 11 }
  let ack = ack_count()
  if ack > 64 { return 12 }
  let published = published_count()
  if published > 2 || (published != 0 && ack != 64) { return 18 }
- let check = blood_storage.replay_check(c"data.log") catch { _ => return 13 }
+ let .Ok(check) = try blood_storage_ext.replay_check(c"data.log") else { return 13 }
  if !(check.status is .Complete) || check.live_keys < ack || check.live_keys > 64 { return 14 }
- let db = blood_storage.open_readonly(c"data.log") catch { _ => return 15 }
- defer { let _ = try blood_storage.close(move db) }
+ let .Ok(db) = try blood_storage_ext.open_readonly(c"data.log") else { return 15 }
+ defer { let _ = try blood_storage_ext.close(move db) }
  let out = [0u8;2]
  for i in 0u64..check.live_keys {
   let k = key(i)
-  if !((try blood_storage.get(db,k,mut out)) is .Ok(.Some(2))) || !std.bytes.eq(out,k) { return 16 }
+  if !((try blood_storage_ext.get(db,k,mut out)) is .Ok(.Some(2))) || !std.bytes.eq(out,k) { return 16 }
  }
  if published == 2 {
-  let backup = blood_storage.open_readonly(c"backup.log") catch { _ => return 19 }
-  defer { let _ = try blood_storage.close(move backup) }
-  if blood_storage.count(backup) != 64 { return 21 }
+  let .Ok(backup) = try blood_storage_ext.open_readonly(c"backup.log") else { return 19 }
+  defer { let _ = try blood_storage_ext.close(move backup) }
+  if blood_storage_ext.count(backup) != 64 { return 21 }
   for i in 0u64..64u64 {
    let k = key(i)
-   if !((try blood_storage.get(backup,k,mut out)) is .Ok(.Some(2))) || !std.bytes.eq(out,k) { return 22 }
+   if !((try blood_storage_ext.get(backup,k,mut out)) is .Ok(.Some(2))) || !std.bytes.eq(out,k) { return 22 }
   }
  }
- std.os.print("RECONCILED acknowledged=${ack} present=${check.live_keys}\n") catch { _ => return 17 }
+ if (try std.os.print("RECONCILED acknowledged=${ack} present=${check.live_keys}\n")).is_err() { return 17 }
  0
 }
 pub fn main() -> u8 {
- provide { blood_storage.Native, std.os.Libc, std.sys.Env.Snapshot, Paths } {
+ provide { blood_storage_ext.Native, std.os.Libc, std.sys.Env.Snapshot, Paths } {
   let args = std.os.args()
   if args.len() != 1 { return 20 }
   if args[0] == "--prepare" { return prepare() }

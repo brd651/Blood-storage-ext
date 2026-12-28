@@ -1,0 +1,17 @@
+namespace blood_storage_ext
+
+test "exclusive lock rejects a second opener until close" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-lock-fixture.log"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  match try open(path) {
+   .Ok(unexpected) => { let _ = try close(move unexpected); assert false },
+   .Err(.Busy) => (),
+   .Err(_) => assert false,
+  }
+  close(move db)?
+  let reopened = open(path)?
+  close(move reopened)?
+ }
+}

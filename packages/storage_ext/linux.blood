@@ -1,0 +1,73 @@
+namespace blood_storage_ext
+
+// Linux system libc entry points, no third-party libraries.
+pub shareable extern service Native {
+ fn open(n: i64, dir: i64, path: std.ffi.CStr, flags: i32, mode: u32) -> i64 = "syscall"
+ fn close(n: i64, fd: i32) -> i64 = "syscall"
+ fn read(n: i64, fd: i32, @ptr mut data: [u8], len: u64, offset: i64) -> i64 = "syscall"
+ fn write(n: i64, fd: i32, @ptr data: [u8], len: u64, offset: i64) -> i64 = "syscall"
+ fn sync(n: i64, fd: i32) -> i64 = "syscall"
+ fn truncate(n: i64, fd: i32, size: i64) -> i64 = "syscall"
+ fn lock(n: i64, fd: i32, flags: i32) -> i64 = "syscall"
+ fn statfs(n: i64, fd: i32, @ptr mut data: [u8]) -> i64 = "syscall"
+ fn stat(n: i64, fd: i32, @ptr mut data: [u8]) -> i64 = "syscall"
+ fn rename(n: i64, olddir: i32, old: std.ffi.CStr, newdir: i32, new: std.ffi.CStr, flags: u32) -> i64 = "syscall"
+ fn unlink(n: i64, dir: i64, path: std.ffi.CStr, flags: i32) -> i64 = "syscall"
+}
+
+// Read until the buffer is full, EOF is reached, or an OS error occurs.
+priv fn read_up_to(fd: i32, offset: u64, mut dst: [u8]) -> i64 needs { Native } {
+ if offset > 0x7fffffffffffffff || dst.len() > 0x7fffffffffffffff - offset { return -1 }
+ let size = dst.len()
+ let p = 0u64
+ while p < size {
+  let n = Native.read(17,fd,mut dst[p..size],size-p,(offset+p).to_i64())
+  if n == -4 { continue }
+  if n < 0 { return -1 }
+  if n == 0 { break }
+  p += n.to_u64()
+ }
+ p.to_i64()
+}
+priv fn read_exact(fd: i32, offset: u64, mut dst: [u8]) -> bool needs { Native } {
+ let size = dst.len()
+ let p = 0u64
+ while p < size {
+  let n = Native.read(17,fd, mut dst[p..size], size-p, (offset+p).to_i64())
+  if n == -4 { continue }
+  if n <= 0 { return false }
+  p += n.to_u64()
+ }
+ true
+}
+priv fn write_exact(fd: i32, offset: u64, src: [u8]) -> bool needs { Native } {
+ if offset > 0x7fffffffffffffff || src.len() > 0x7fffffffffffffff-offset { return false }
+ let p = 0u64
+ while p < src.len() {
+  let n = Native.write(18,fd, src[p..src.len()], src.len()-p, (offset+p).to_i64())
+  if n == -4 { continue }
+  if n <= 0 { return false }
+  p += n.to_u64()
+ }
+ true
+}
+
+// Linux x86-64 struct stat starts with device and inode as 64-bit words.
+priv fn same_file(fd: i32, other: i32) -> bool needs { Native } {
+ let a = [0u8;144]
+ let b = [0u8;144]
+ if Native.stat(5,fd,mut a) != 0 || Native.stat(5,other,mut b) != 0 { return false }
+ std.bytes.eq(a[0..16],b[0..16])
+}
+
+/// Available bytes on the filesystem containing an open directory.
+pub fn available_bytes(directory_fd: i32) -> u64 needs { Native } fails { Error } {
+ if directory_fd < 0 { fail Error.Invalid }
+ let data = [0u8;120]
+ if Native.statfs(138,directory_fd,mut data) != 0 { fail Error.Io }
+ let size = std.bytes.load_u64_le(data,8)
+ let blocks = std.bytes.load_u64_le(data,32)
+ if size == 0 { fail Error.Io }
+ if blocks > std.u64.MAX/size { return std.u64.MAX }
+ blocks*size
+}

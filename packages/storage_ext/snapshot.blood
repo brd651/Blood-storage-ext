@@ -1,0 +1,88 @@
+namespace blood_storage_ext
+
+// Snapshot layout counts exactly the same encoded records that the writer
+// batches below. The index is stable for the duration of this borrowed call.
+pub fn snapshot_size(db: Store) -> u64 fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ let total = 0u64
+ let payload = 0u64
+ for e in db.entries {
+  if !e.live { continue }
+  let need = 8+e.len+e.size
+  if need > CAP { fail Error.Bounds }
+  if payload == 0 || need > CAP-payload {
+   if total > 0x7fffffffffffffff-16 { fail Error.Bounds }
+   total += 16
+   payload = 0
+  }
+  if total > 0x7fffffffffffffff-need { fail Error.Bounds }
+  total += need
+  payload += need
+ }
+ total
+}
+// Write a compacted snapshot to a new, exclusively created file. The source
+// remains open and unchanged. The caller chooses how to publish the snapshot.
+pub fn checkpoint(db: Store, path: std.ffi.CStr) needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ checkpoint_at(db,-100,path)?
+}
+priv fn checkpoint_at(db: Store, dir: i32, path: std.ffi.CStr) needs { Native } fails { Error } {
+ let target = snapshot_at(db,dir,path)?
+ close(move target)?
+}
+priv fn snapshot_at(db: Store, dir: i32, path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ snapshot_at_budget(db,dir,path,0xffffffffffffffffu64)?
+}
+// The optional ceiling is used by tests to exercise low-space handling
+// without filling a filesystem. Always inspect the newly created destination
+// descriptor so relative, absolute and cross-filesystem paths are covered.
+priv fn snapshot_at_budget(db: Store, dir: i32, path: std.ffi.CStr, ceiling: u64)
+ -> Store needs { Native } fails { Error } {
+ snapshot_injected(db,dir,path,ceiling,0)?
+}
+priv fn snapshot_injected(db: Store, dir: i32, path: std.ffi.CStr, ceiling: u64, fault: u32)
+ -> Store needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ let planned = snapshot_size(db)?
+ let target = open_flags(dir,path,true)?
+ let free = match try available_bytes(target.fd) {
+  .Ok(n) => n,
+  .Err(e) => {
+   let _ = try close(move target)
+   let _ = Native.unlink(263,dir.to_i64(),path,0)
+   fail e
+  },
+ }
+ if planned > free || planned > ceiling {
+  let _ = try close(move target)
+  let _ = Native.unlink(263,dir.to_i64(),path,0)
+  fail Error.NoSpace
+ }
+ let ok = true
+ let value = [0u8;4096]
+ let batch = Batch.new()
+ for e in db.entries {
+  if !e.live { continue }
+  if !read_exact(db.fd,e.offset,mut value[0..e.size]) { ok = false; break }
+  if !batch.put(e.key[0..e.len],value[0..e.size]) {
+   if (try snapshot_commit(mut target,batch,fault)).is_err() { ok = false; break }
+   batch = Batch.new()
+   if !batch.put(e.key[0..e.len],value[0..e.size]) { ok = false; break }
+  }
+ }
+ if ok && (try snapshot_commit(mut target,batch,fault)).is_err() { ok = false }
+ if target.end != planned { ok = false }
+ if Native.sync(74,target.fd) != 0 { ok = false }
+ if !ok {
+  let _ = try close(move target)
+  if fault != 0 { let _ = Native.unlink(263,dir.to_i64(),path,0) }
+  fail Error.Io
+ }
+ move target
+}
+priv fn snapshot_commit(mut target: Store, batch: Batch, fault: u32) needs { Native } fails { Error } {
+ if fault == 2 { commit_at_fault(mut target,batch,1,false)? }
+ else if fault == 3 { commit_at_fault(mut target,batch,0xffffffffffffffffu64,true)? }
+ else { commit(mut target,batch)? }
+}

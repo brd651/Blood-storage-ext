@@ -6,19 +6,19 @@ extern service Linux {
  fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 = "syscall"
 }
 // Opt-in process termination harness. Run in an empty temporary directory.
-priv fn child(stage: i64) -> u8 needs { Linux, blood_storage.Native } {
- let db = blood_storage.open(c"source.log") catch { _ => return 1 }
- defer { let _ = try blood_storage.close(move db) }
- let batch = blood_storage.Batch.new()
+priv fn child(stage: i64) -> u8 needs { Linux, blood_storage_ext.Native } {
+ let .Ok(db) = try blood_storage_ext.open(c"source.log") else { return 1 }
+ defer { let _ = try blood_storage_ext.close(move db) }
+ let batch = blood_storage_ext.Batch.new()
  if !batch.put(b"key",b"new") { return 2 }
  if stage == 0 { terminate() }
- if (try blood_storage.commit(mut db,batch)).is_err() { return 3 }
+ if (try blood_storage_ext.commit(mut db,batch)).is_err() { return 3 }
  if stage == 1 { terminate() }
- if (try blood_storage.checkpoint(db,c"temporary.log")).is_err() { return 4 }
+ if (try blood_storage_ext.checkpoint(db,c"temporary.log")).is_err() { return 4 }
  if stage == 2 { terminate() }
  let dir = Linux.directory(257,-100,c".",0x90000,0)
  if dir < 0 { return 5 }
- if (try blood_storage.publish_backup(db,c"temporary2.log",c"published.log",dir.to_i32())).is_err() { return 6 }
+ if (try blood_storage_ext.publish_backup(db,c"temporary2.log",c"published.log",dir.to_i32())).is_err() { return 6 }
  terminate()
  7
 }
@@ -26,33 +26,33 @@ priv fn terminate() needs { Linux } {
  let pid = Linux.call(39,0,0,0,0,0,0)
  let _ = Linux.call(62,pid,9,0,0,0,0)
 }
-priv fn snapshot_ok(path: std.ffi.CStr) -> bool needs { blood_storage.Native } {
- let info = blood_storage.verify(path) catch { _ => return false }
+priv fn snapshot_ok(path: std.ffi.CStr) -> bool needs { blood_storage_ext.Native } {
+ let .Ok(info) = try blood_storage_ext.verify(path) else { return false }
  if info.incomplete_tail || info.frames != 1 { return false }
- let saved = blood_storage.open(path) catch { _ => return false }
- defer { let _ = try blood_storage.close(move saved) }
+ let .Ok(saved) = try blood_storage_ext.open(path) else { return false }
+ defer { let _ = try blood_storage_ext.close(move saved) }
  let value = [0u8;8]
- let count = blood_storage.get(saved,b"key",mut value) catch { _ => return false }
+ let .Ok(count) = try blood_storage_ext.get(saved,b"key",mut value) else { return false }
  count is .Some(3) && value[0..3] == b"new"
 }
 pub fn main() -> u8 {
- provide { Linux, blood_storage.Native } {
+ provide { Linux, blood_storage_ext.Native } {
   // mkdir is exclusive. Never enter or remove an existing directory.
-  if Linux.path(83,c"blood-storage-recovery-scratch",448) != 0 { return 12 }
-  if Linux.path(80,c"blood-storage-recovery-scratch",0) != 0 { return 13 }
+  if Linux.path(83,c"blood-storage-ext-recovery-scratch",448) != 0 { return 12 }
+  if Linux.path(80,c"blood-storage-ext-recovery-scratch",0) != 0 { return 13 }
   defer {
    let _ = Linux.path(80,c"..",0)
-   let _ = Linux.path(84,c"blood-storage-recovery-scratch",0)
+   let _ = Linux.path(84,c"blood-storage-ext-recovery-scratch",0)
   }
-  let db = blood_storage.create(c"source.log") catch { _ => return 1 }
-  defer { let _ = try blood_storage.remove(c"source.log") }
-  defer { let _ = try blood_storage.remove(c"temporary.log") }
-  defer { let _ = try blood_storage.remove(c"temporary2.log") }
-  defer { let _ = try blood_storage.remove(c"published.log") }
-  let b = blood_storage.Batch.new()
-  if !b.put(b"key",b"old") { let _ = try blood_storage.close(move db); return 2 }
-  if (try blood_storage.commit(mut db,b)).is_err() { let _ = try blood_storage.close(move db); return 3 }
-  if (try blood_storage.close(move db)).is_err() { return 4 }
+  let .Ok(db) = try blood_storage_ext.create(c"source.log") else { return 1 }
+  defer { let _ = try blood_storage_ext.remove(c"source.log") }
+  defer { let _ = try blood_storage_ext.remove(c"temporary.log") }
+  defer { let _ = try blood_storage_ext.remove(c"temporary2.log") }
+  defer { let _ = try blood_storage_ext.remove(c"published.log") }
+  let b = blood_storage_ext.Batch.new()
+  if !b.put(b"key",b"old") { let _ = try blood_storage_ext.close(move db); return 2 }
+  if (try blood_storage_ext.commit(mut db,b)).is_err() { let _ = try blood_storage_ext.close(move db); return 3 }
+  if (try blood_storage_ext.close(move db)).is_err() { return 4 }
   for stage in 0u64..4u64 {
    let pid = Linux.call(57,0,0,0,0,0,0)
    if pid < 0 { return 5 }
@@ -63,12 +63,12 @@ pub fn main() -> u8 {
    }
    let status = [0u8;4]
    if Linux.wait(61,pid,mut status,0,0) != pid || status[0] != 9 { return 6 }
-   let store = blood_storage.open(c"source.log") catch { _ => return 7 }
+   let .Ok(store) = try blood_storage_ext.open(c"source.log") else { return 7 }
    let out = [0u8;8]
-   let value = try blood_storage.get(store,b"key",mut out)
-   if (try blood_storage.close(move store)).is_err() { return 8 }
+   let value = try blood_storage_ext.get(store,b"key",mut out)
+   if (try blood_storage_ext.close(move store)).is_err() { return 8 }
    if stage >= 2 && !snapshot_ok(c"temporary.log") { return 14 }
-   if stage == 2 { let _ = try blood_storage.remove(c"temporary.log") }
+   if stage == 2 { let _ = try blood_storage_ext.remove(c"temporary.log") }
    if stage == 3 && !snapshot_ok(c"published.log") { return 15 }
    match value {
     .Ok(.Some(3)) => { if stage == 0 && out[0..3] != b"old" { return 9 }

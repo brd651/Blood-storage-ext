@@ -1,0 +1,29 @@
+namespace blood_storage_ext
+
+pub fn commit(mut db: Store, b: Batch) needs { Native } fails { Error } {
+ commit_at_fault(mut db,b,0xffffffffffffffffu64,false)?
+}
+// Explicit fault parameters keep tests isolated without process-global hooks.
+// The normal entry point always permits the complete write and sync.
+priv fn commit_at_fault(mut db: Store, b: Batch, write_budget: u64, fail_sync: bool)
+ needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ if db.readonly { fail Error.Invalid }
+ if b.count == 0 { return }
+ if db.end > 0x7fffffffffffffff - 16 - b.len { fail Error.Bounds }
+ if !fits(db,b.bytes[0..b.len],b.count) { fail Error.Bounds }
+ let header = [0u8;16]
+ std.bytes.store_u32_le_slice(mut header,0,0x31545342)
+ std.bytes.store_u32_le_slice(mut header,4,b.len.to_u32())
+ std.bytes.store_u32_le_slice(mut header,8,b.count.to_u32())
+ std.bytes.store_u32_le_slice(mut header,12,std.hash.crc32(b.bytes[0..b.len]))
+ db.poisoned = true
+ let h = std.num.min(write_budget,16)
+ if !write_exact(db.fd,db.end,header[0..h]) || h != 16 { fail Error.Uncertain }
+ let n = std.num.min(write_budget-16,b.len)
+ if !write_exact(db.fd,db.end+16,b.bytes[0..n]) || n != b.len || fail_sync || Native.sync(74,db.fd) != 0 { fail Error.Uncertain }
+ apply(mut db,b.bytes[0..b.len],b.count,db.end+16)
+ db.end += 16+b.len
+ db.poisoned = false
+ db.generation = std.sync.next_unique_id()
+}

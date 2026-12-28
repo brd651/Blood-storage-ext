@@ -1,0 +1,84 @@
+namespace blood_storage_ext
+
+@derive(Copy)
+pub enum Error { Io, Busy, Corrupt, Invalid, Bounds, Poisoned, NoSpace, Uncertain, PublishedUnsynced }
+
+pub const MAX_KEYS: u64 = 65536
+
+pub linear struct Store { priv fd: i32, priv end: u64, priv entries: Vec<Entry>, priv index: Vec<u64>, priv owner: u64, priv generation: u64, priv recovery: RecoveryStats, priv poisoned: bool, priv readonly: bool }
+
+pub fn open(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ open_flags(-100,path, false)?
+}
+/// Open a complete replayable file without repairing or writing it.
+pub fn open_readonly(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ open_mode(-100,path,false,true)?
+}
+pub fn create(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ open_flags(-100,path, true)?
+}
+
+/// Create under a caller-owned trusted directory and persist its new entry.
+pub fn create_at(directory_fd: i32, path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ if directory_fd < 0 { fail Error.Invalid }
+ let db = open_flags(directory_fd,path,true)?
+ if Native.sync(74,directory_fd) != 0 {
+  let _ = try close(move db)
+  fail Error.PublishedUnsynced
+ }
+ move db
+}
+priv fn open_flags(dir: i32, path: std.ffi.CStr, exclusive: bool) -> Store needs { Native } fails { Error } {
+ open_mode(dir,path,exclusive,false)?
+}
+priv fn open_mode(dir: i32, path: std.ffi.CStr, exclusive: bool, readonly: bool) -> Store needs { Native } fails { Error } {
+ let flags = if exclusive { 0x800c2 } else if readonly { 0xa0000 } else { 0x80042 }
+ let fd = Native.open(257,dir.to_i64(),path,flags,384).to_i32()
+ if fd < 0 { fail Error.Io }
+ if Native.lock(73,fd,6) != 0 { let _ = Native.close(3,fd); fail Error.Busy }
+ // An opener may have obtained the old inode immediately before a rename.
+ // Verify the pathname after acquiring the lock.
+ let current = Native.open(257,dir.to_i64(),path,0x80000,0).to_i32()
+ if current < 0 { let _ = Native.close(3,fd); fail Error.Io }
+ let matches_path = same_file(fd,current)
+ let _ = Native.close(3,current)
+ if !matches_path { let _ = Native.close(3,fd); fail Error.Busy }
+ let db = Store { fd, end: 0, entries: [], index: [], owner: std.sync.next_unique_id(), generation: 0, recovery: RecoveryStats { frames: 0, valid_bytes: 0, recovered_tail: false }, poisoned: false, readonly }
+ let payload = [0u8;16384]
+ loop {
+  let frame = match try scan_frame(fd,db.end,mut payload) {
+   .Ok(f) => f,
+   .Err(e) => { let _ = try close(move db); fail e },
+  }
+  if frame is .End { break }
+  if frame is .Torn {
+   if readonly { let _ = try close(move db); fail Error.Corrupt }
+   db.recovery.recovered_tail = true
+   if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
+   break
+  }
+  let .Data { len, count } = frame else { let _ = try close(move db); fail Error.Corrupt }
+  if !fits(db,payload[0..len],count) { let _ = try close(move db); fail Error.Bounds }
+  apply(mut db,payload[0..len],count,db.end+16)
+  db.end += 16+len
+  db.recovery.frames += 1
+  db.recovery.valid_bytes = db.end
+ }
+ move db
+}
+
+pub fn close(move db: Store) needs { Native } fails { Error } {
+ let Store { fd, .. } = move db
+ if Native.close(3,fd) != 0 { fail Error.Io }
+}
+
+
+pub fn remove(path: std.ffi.CStr) needs { Native } fails { Error } {
+ if Native.unlink(263,-100,path,0) != 0 { fail Error.Io }
+}
+
+
+/// Number of currently indexed keys.
+pub fn count(db: Store) -> u64 { db.index.len() }
+/// Logical log length, including frame headers and superseded records.
+pub fn log_bytes(db: Store) -> u64 { db.end }

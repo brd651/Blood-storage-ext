@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: blood-storage
+          path: blood-storage-ext
           persist-credentials: false
       - name: Fetch the pinned SHA-256 runtime
         run: |
@@ -39,12 +39,12 @@ jobs:
           echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
       - name: Qualify source, static executable and optional adapters
         run: |
-          PATH="/usr/bin:$PATH" make -C blood-storage qualify
-          cd blood-storage/.work/dist
-          sha256sum -c *-1.3.0-SHA256SUMS
+          PATH="/usr/bin:$PATH" make -C blood-storage-ext qualify
+          cd blood-storage-ext/.work/dist
+          sha256sum -c *-2.0.0-SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: blood-storage-linux-x86_64
-          path: blood-storage/.work/dist/*
+          name: blood-storage-ext-linux-x86_64
+          path: blood-storage-ext/.work/dist/*
           include-hidden-files: true
           if-no-files-found: error

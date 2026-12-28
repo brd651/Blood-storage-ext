@@ -1,0 +1,41 @@
+namespace blood_storage_ext
+
+priv const CAP: u64 = 16384
+
+@derive(Copy)
+pub struct Batch { priv bytes: [u8; 16384], priv len: u64, priv count: u64 }
+
+pub fn Batch.new() -> Batch { Batch { bytes: [0u8; 16384], len: 0, count: 0 } }
+
+priv fn add(mut b: Batch, key: [u8], value: [u8], deleted: bool) -> bool {
+ if key.len() == 0 || key.len() > 128 || value.len() > 4096 { return false }
+ let need = 8 + key.len() + value.len()
+ if need > CAP - b.len { return false }
+ std.bytes.store_u32_le_slice(mut b.bytes,b.len,key.len().to_u32())
+ std.bytes.store_u32_le_slice(mut b.bytes, b.len+4, if deleted { 0xffffffff } else { value.len().to_u32() })
+ let p = b.len+8
+ for i in 0..key.len() { b.bytes[p+i] = key[i] }
+ for i in 0..value.len() { b.bytes[p+key.len()+i] = value[i] }
+ b.len += need
+ b.count += 1
+ true
+}
+pub fn Batch.put(mut b: Batch, key: [u8], value: [u8]) -> bool { add(mut b, key, value, false) }
+pub fn Batch.delete(mut b: Batch, key: [u8]) -> bool { add(mut b, key, [], true) }
+
+priv fn valid(data: [u8], count: u64) -> bool {
+ let p = 0u64
+ for _ in 0..count {
+  if data.len()-p < 8 { return false }
+  let k = std.bytes.load_u32_le(data,p).to_u64()
+  let v = std.bytes.load_u32_le(data,p+4).to_u64()
+  p += 8
+  if k == 0 || k > 128 || k > data.len()-p { return false }
+  p += k
+  if v != 0xffffffff {
+   if v > 4096 || v > data.len()-p { return false }
+   p += v
+  }
+ }
+ p == data.len()
+}

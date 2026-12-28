@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory(prefix="storage-qualification-") as tmp:
         return result.stdout
 
     output = run("--prepare").splitlines(keepends=True)
-    root = Path(tmp) / "blood-storage-qualification"
+    root = Path(tmp) / "blood-storage-ext-qualification"
     ack = [f"ACK {i}\n" for i in range(64)]
     pub = ["PUB replacement\n", "PUB backup\n"]
     assert output == ack + pub

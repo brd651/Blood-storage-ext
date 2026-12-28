@@ -1,0 +1,88 @@
+namespace blood_storage_ext
+
+test "destination preflight rejects insufficient space without publishing" {
+ provide { Native } {
+  let source = c"/tmp/blood-storage-ext-space-source.log"
+  let temporary = c"/tmp/blood-storage-ext-space-temp.log"
+  let backup = c"/tmp/blood-storage-ext-space-backup.log"
+  let restored = c"/tmp/blood-storage-ext-space-restored.log"
+  defer { let _ = try remove(source) }
+  defer { let _ = try remove(temporary) }
+  defer { let _ = try remove(backup) }
+  defer { let _ = try remove(restored) }
+  let db = create(source)?
+  defer { let _ = try close(move db) }
+  let b = Batch.new()
+  assert b.put(b"a",b"1") && b.put(b"b",b"2")
+  commit(mut db,b)?
+  assert snapshot_size(db)? == 36
+  match try snapshot_at_budget(db,-100,temporary,35) {
+   .Err(Error.NoSpace) => {},
+   .Err(_) => { assert false },
+   .Ok(unexpected) => { let _ = try close(move unexpected); assert false },
+  }
+  assert Native.open(257,-100,temporary,0x80000,0) < 0
+  let dir = Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = Native.close(3,dir) }
+  publish_backup(db,temporary,backup,dir)?
+  restore(backup,restored)?
+  let bv = verify(backup)?
+  let rv = verify(restored)?
+  assert bv.bytes == snapshot_size(db)? && rv.bytes == bv.bytes
+  assert bv.frames == 1 && rv.frames == 1
+  // Existing destination must survive an attempted exclusive snapshot.
+  assert (try checkpoint(db,backup)).is_err()
+  assert verify(backup)?.bytes == bv.bytes
+ }
+}
+
+test "snapshot size matches batched publication and empty stores" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-size-test.log"
+  let target = c"/tmp/blood-storage-ext-size-test.snapshot"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  defer { let _ = try remove(target) }
+  assert (try snapshot_size(db)) is .Ok(0)
+  let b = Batch.new()
+  assert b.put(b"a",b"1")
+  assert b.put(b"b",b"2")
+  assert (try commit(mut db,b)).is_ok()
+  assert (try snapshot_size(db)) is .Ok(36)
+  assert (try checkpoint(db,target)).is_ok()
+  let v = verify(target) catch { _ => { assert false; return } }
+  assert v.bytes == 36 && v.frames == 1 && !v.incomplete_tail
+  assert (try close(move db)).is_ok()
+ }
+}
+
+test "durable replay deletion and checkpoint" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-ext-test.log"
+  let snapshot = c"/tmp/blood-storage-ext-test.snapshot"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  let b = Batch.new()
+  assert b.put(b"a",b"first")
+  assert b.put(b"b",b"second")
+  assert (try commit(mut db,b)).is_ok()
+  let b2 = Batch.new()
+  assert b2.delete(b"a")
+  assert b2.put(b"b",b"updated")
+  assert (try commit(mut db,b2)).is_ok()
+  close(move db)?
+  let reopened = open(path)?
+  let value = [0u8;16]
+  assert (try get(reopened,b"a",mut value)) is .Ok(.None)
+  assert (try get(reopened,b"b",mut value)) is .Ok(.Some(7))
+  assert value[0..7] == b"updated"
+  assert (try checkpoint(reopened,snapshot)).is_ok()
+  defer { let _ = try remove(snapshot) }
+  close(move reopened)?
+  let compact = open(snapshot)?
+  assert (try get(compact,b"b",mut value)) is .Ok(.Some(7))
+  assert (try get(compact,b"a",mut value)) is .Ok(.None)
+  close(move compact)?
+ }
+}

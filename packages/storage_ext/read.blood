@@ -1,0 +1,57 @@
+namespace blood_storage_ext
+
+/// Borrowed read position for submitting a positional read before any mutation
+/// or close. Never close, seek, write or lock the descriptor through this view.
+pub struct ReadSpan { pub fd: i32, pub offset: u64, pub size: u64 }
+pub fn locate(db: Store, key: [u8]) -> Option<ReadSpan> needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ let pos = lower(db,key)
+ if pos < db.index.len() {
+  let e = db.entries[db.index[pos]]
+  if matches(e,key) {
+   return .Some(ReadSpan { fd: db.fd, offset: e.offset, size: e.size })
+  }
+ }
+ .None
+}
+pub fn get(db: Store, key: [u8], mut dst: [u8]) -> Option<u64> needs { Native } fails { Error } {
+ let .Some(span) = locate(db,key)? else { return .None }
+ if span.size > dst.len() { fail Error.Bounds }
+ if !read_exact(span.fd,span.offset,mut dst[0..span.size]) { fail Error.Io }
+ .Some(span.size)
+}
+
+/// A bounded key for batched reads.
+@derive(Copy)
+pub struct ReadKey { priv bytes: [u8;128], priv len: u64 }
+pub fn read_key(key: [u8]) -> ReadKey fails { Error } {
+ if key.len() == 0 || key.len() > 128 { fail Error.Bounds }
+ let k = ReadKey { bytes: [0u8;128], len: key.len() }
+ for i in 0u64..key.len() { k.bytes[i] = key[i] }
+ k
+}
+pub enum ReadResult { Missing, Found { offset: u64, len: u64 } }
+/// Read up to 256 keys in input order into a packed output buffer. Duplicate
+/// keys have independent result entries. Missing keys consume no output bytes.
+/// On error discard the output buffer.
+pub fn get_many(db: Store, keys: [ReadKey], mut out: [u8]) -> Vec<ReadResult>
+ needs { Native } fails { Error } {
+ if keys.len() > 256 { fail Error.Bounds }
+ if db.poisoned { fail Error.Poisoned }
+ let results: Vec<ReadResult> = []
+ let used = 0u64
+ for k in keys {
+  let key = k.bytes[0..k.len]
+  let pos = lower(db,key)
+  if pos >= db.index.len() || !matches(db.entries[db.index[pos]],key) {
+   results.push(.Missing)
+   continue
+  }
+  let e = db.entries[db.index[pos]]
+  if e.size > out.len()-used { fail Error.Bounds }
+  if !read_exact(db.fd,e.offset,mut out[used..used+e.size]) { fail Error.Io }
+  results.push(.Found { offset: used, len: e.size })
+  used += e.size
+ }
+ results
+}

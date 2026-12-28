@@ -1,0 +1,44 @@
+namespace blood_storage_ext
+
+/// Cursor positions remain valid until the next successful commit.
+pub struct Cursor { priv slot: u64, priv owner: u64, priv generation: u64, priv prefix: [u8;128], priv prefix_len: u64, priv stop: u64 }
+pub fn cursor(db: Store) -> Cursor { Cursor { slot: 0, owner: db.owner, generation: db.generation, prefix: [0u8;128], prefix_len: 0, stop: db.index.len() } }
+pub fn next(db: Store, mut it: Cursor, mut key: [u8], mut value: [u8]) -> Option<(u64,u64)>
+ needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ if it.owner != db.owner || it.generation != db.generation { fail Error.Invalid }
+ while it.slot < it.stop {
+  let e = db.entries[db.index[it.slot]]
+  if !e.live { it.slot += 1; continue }
+  if !std.bytes.starts_with(e.key[0..e.len],it.prefix[0..it.prefix_len]) { return .None }
+  if key.len() < e.len || value.len() < e.size { fail Error.Bounds }
+  if !read_exact(db.fd,e.offset,mut value[0..e.size]) { fail Error.Io }
+  for i in 0..e.len { key[i] = e.key[i] }
+  it.slot += 1
+  return .Some((e.len,e.size))
+ }
+ .None
+}
+
+
+/// Prefix scan starts at the first key greater than or equal to the prefix.
+/// Empty prefixes select all keys. The cursor stops when the prefix changes.
+pub fn prefix_cursor(db: Store, prefix: [u8]) -> Cursor fails { Error } {
+ if prefix.len() > 128 { fail Error.Bounds }
+ let it = cursor(db)
+ it.slot = lower(db,prefix)
+ it.prefix_len = prefix.len()
+ for i in 0u64..prefix.len() { it.prefix[i] = prefix[i] }
+ it
+}
+
+/// Scan the half-open lexicographic interval [lower_key, upper_key).
+pub fn range_cursor(db: Store, lower_key: [u8], upper_key: [u8]) -> Cursor fails { Error } {
+ if lower_key.len() > 128 || upper_key.len() > 128 { fail Error.Bounds }
+ if std.bytes.cmp(lower_key,upper_key) is .Greater { fail Error.Invalid }
+ let it = cursor(db)
+ it.slot = lower(db,lower_key)
+ it.stop = lower(db,upper_key)
+ if it.slot > it.stop { fail Error.Invalid }
+ it
+}
