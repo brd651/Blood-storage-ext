@@ -1,5 +1,16 @@
 # Blood-storage compatibility and validation
 
+## 1.3.0
+
+Run `make mixed` to measure ordered, permuted and repeated writes with
+reference-map checks. `make simulate-recovery` prepares and reconciles an
+isolated 64-batch run. It cannot establish machine or device durability.
+The native and adapter tests cover replay capacity, ordered operations,
+publication errors, queue exhaustion and draining at ticket rollover.
+
+See the [1.3 API snapshot](api-1.3.txt), [migration notes](../CHANGELOG.md)
+and [release checks](release.md).
+
 ## 1.2.0
 
 The snapshot preflight and writer share batched layout rules. The tests
@@ -14,7 +25,7 @@ record headers before and after reopen and backup restore. The generated
 pilot logs belong in that disposable directory. Existing application databases
 are outside this exercise.
 
-See [release checks](release.md) and the [current API snapshot](api-1.2.txt).
+See [release checks](release.md) and the [1.2 API snapshot](api-1.2.txt).
 
 ## Historical 1.0.0 baseline
 

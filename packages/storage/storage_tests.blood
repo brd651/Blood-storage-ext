@@ -1,5 +1,106 @@
 namespace blood_storage
 
+test "ordered capacity checks respect duplicate and delete sequence" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-capacity-order.log"
+  defer { let _ = try remove(path) }
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  let initial = Batch.new()
+  assert initial.put(b"a",b"1") && initial.put(b"b",b"2")
+  commit(mut db,initial)?
+  let forward = Batch.new()
+  assert forward.delete(b"a") && forward.put(b"c",b"3") && forward.put(b"c",b"4")
+  assert fits_limit(db,forward.bytes[0..forward.len],forward.count,2)
+  let reverse = Batch.new()
+  assert reverse.put(b"c",b"3") && reverse.delete(b"a")
+  assert !fits_limit(db,reverse.bytes[0..reverse.len],reverse.count,2)
+  assert fits_limit(db,reverse.bytes[0..reverse.len],reverse.count,3)
+ }
+}
+
+test "replay check is read only and shares structural validation" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-replay-check.log"
+  defer { let _ = try remove(path) }
+  {
+   let db = create(path)?
+   defer { let _ = try close(move db) }
+   let b = Batch.new()
+   assert b.put(b"a",b"old") && b.put(b"b",b"two")
+   commit(mut db,b)?
+   let edit = Batch.new()
+   assert edit.delete(b"a") && edit.put(b"a",b"new")
+   commit(mut db,edit)?
+  }
+  let original = verify(path)?
+  let replay = replay_check(path)?
+  assert replay.status is .Complete
+  assert replay.frames == original.frames && replay.valid_bytes == original.bytes && replay.live_keys == 2
+  let fd = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd >= 0
+  let torn = [1u8;3]
+  assert write_exact(fd,original.bytes,torn)
+  let _ = Native.close(3,fd)
+  let check = replay_check(path)?
+  assert check.status is .Torn && check.failing_offset == original.bytes && check.live_keys == 2
+  assert verify(path)?.incomplete_tail
+  let again = replay_check(path)?
+  assert again.status is .Torn && again.valid_bytes == original.bytes
+  let fd2 = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd2 >= 0
+  let checksum = [0u8;1]
+  assert read_exact(fd2,12,mut checksum)
+  checksum[0] ^= 1
+  assert write_exact(fd2,12,checksum)
+  let _ = Native.close(3,fd2)
+  let corrupt = replay_check(path)?
+  assert corrupt.status is .Corrupt && corrupt.failing_offset == 0
+  assert (try verify(path)) is .Err(Error.Corrupt)
+ }
+}
+
+test "restore publication preserves names and distinguishes visible failures" {
+ provide { Native, std.Unsafe } {
+  let dir = Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = Native.close(3,dir) }
+  let src = c"blood-storage-restore-pub-source.log"
+  let tmp = c"blood-storage-restore-pub-temp.log"
+  let dst = c"blood-storage-restore-pub-dest.log"
+  defer { let _ = Native.unlink(263,dir.to_i64(),src,0) }
+  defer { let _ = Native.unlink(263,dir.to_i64(),tmp,0) }
+  defer { let _ = Native.unlink(263,dir.to_i64(),dst,0) }
+  {
+   let db = create_at(dir,src)?
+   defer { let _ = try close(move db) }
+   let b = Batch.new()
+   assert b.put(b"key",b"value")
+   commit(mut db,b)?
+  }
+  assert (try restore_publish(dir,src,c"../bad",dst)) is .Err(Error.Invalid)
+  assert (try restore_publish(dir,src,tmp,c"/bad")) is .Err(Error.Invalid)
+  for stage in 1u32..5u32 {
+   assert (try restore_publish_fault(dir,src,tmp,dst,stage)).is_err()
+   assert Native.open(257,dir.to_i64(),dst,0x80000,0) < 0
+   assert Native.open(257,dir.to_i64(),tmp,0x80000,0) < 0
+  }
+  // Rename succeeded, but directory synchronization failed.
+  assert (try restore_publish_fault(dir,src,tmp,dst,5)) is .Err(Error.PublishedUnsynced)
+  assert (try restore_publish(dir,src,tmp,dst)).is_err()
+  assert replay_check(c"/tmp/blood-storage-restore-pub-dest.log")?.status is .Complete
+  assert Native.unlink(263,dir.to_i64(),dst,0) == 0
+  // Rename and directory sync succeeded, but closing the owned directory
+  // duplicate reports failure. The published file must remain visible.
+  assert (try restore_publish_fault(dir,src,tmp,dst,6)) is .Err(Error.PublishedUnsynced)
+  assert replay_check(c"/tmp/blood-storage-restore-pub-dest.log")?.status is .Complete
+  assert Native.unlink(263,dir.to_i64(),dst,0) == 0
+  assert (try restore_publish(dir,src,tmp,dst)).is_ok()
+  assert replay_check(c"/tmp/blood-storage-restore-pub-dest.log")?.status is .Complete
+  assert replay_check(c"/tmp/blood-storage-restore-pub-source.log")?.status is .Complete
+ }
+}
+
 test "destination preflight rejects insufficient space without publishing" {
  provide { Native } {
   let source = c"/tmp/blood-storage-space-source.log"

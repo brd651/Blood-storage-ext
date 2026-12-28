@@ -73,13 +73,15 @@ pub fn WriterQueue.dispatch(mut q: WriterQueue) -> Option<WriteCommand> {
  if q.active { return .None }
  let best = 0xffffffffffffffffu64
  let slot = 0u64
+ let found = false
  for i in 0..q.slots.len() {
-  if q.slots[i].state == 1 && q.slots[i].generation < best {
+  if q.slots[i].state == 1 && (!found || q.slots[i].generation < best) {
    best = q.slots[i].generation
    slot = i
+   found = true
   }
  }
- if best == 0xffffffffffffffffu64 { return .None }
+ if !found { return .None }
  q.active = true
  q.slots[slot].state = 2
  let ticket = WriteTicket { owner: q.owner, generation: best, slot }
@@ -127,6 +129,21 @@ pub fn WriterQueue.drained(q: WriterQueue) -> bool {
  if q.active { return false }
  for s in q.slots { if s.state != 0 { return false } }
  true
+}
+
+test "last generation dispatches and cannot wrap" {
+ let q = WriterQueue.new(2)?
+ q.generation = 0xfffffffffffffffeu64
+ let ticket = q.submit_replace()?
+ assert (try q.submit_replace()) is .Err(WriterError.Closed)
+ let .Some(command) = q.dispatch() else { assert false; return }
+ assert command.ticket == ticket
+ assert q.cancel_wait(ticket)
+ assert q.finish(ticket,.Replaced)
+ assert !q.finish(ticket,.Replaced)
+ let .Some(done) = q.take() else { assert false; return }
+ assert done.ticket == ticket && done.abandoned && done.outcome is .Replaced
+ assert q.drained() && q.take().is_none()
 }
 
 test "writer queue retains active outcomes and cancels queued work" {

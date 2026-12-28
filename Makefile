@@ -59,10 +59,21 @@ adapters: check
 .PHONY: qualify
 qualify:
 	$(MAKE) package
-	$(MAKE) migration recovery benchmark adapters capacity
+	$(MAKE) migration recovery benchmark adapters capacity mixed simulate-recovery
 
 .PHONY: capacity
 capacity: check
 	mkdir -p .work
 	$(BLOOD) build storage_capacity.main --release -o .work/storage_capacity
 	@set -eu; dir=$$(mktemp -d); (cd "$$dir" && "$(CURDIR)/.work/storage_capacity"); rmdir "$$dir"
+
+.PHONY: mixed simulate-recovery
+mixed: check
+	mkdir -p .work
+	$(BLOOD) build storage_mixed.main --release -o .work/storage_mixed
+	@set -eu; dir=$$(mktemp -d); (cd "$$dir" && "$(CURDIR)/.work/storage_mixed"); rmdir "$$dir"
+
+simulate-recovery: check
+	mkdir -p .work
+	$(BLOOD) build storage_qualification.main --release -o .work/storage_qualification
+	python3 tests/qualification.py

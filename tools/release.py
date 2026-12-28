@@ -15,7 +15,7 @@ import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = ROOT / "docs/api-1.2.txt"
+BASELINE = ROOT / "docs/api-1.3.txt"
 VERSION = (ROOT / "VERSION").read_text().strip()
 
 

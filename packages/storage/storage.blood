@@ -20,7 +20,7 @@ pub const MAX_KEYS: u64 = 65536
 @derive(Copy)
 pub struct Batch { priv bytes: [u8; 16384], priv len: u64, priv count: u64 }
 priv struct Entry { key: [u8; 128], len: u64, offset: u64, size: u64, live: bool }
-pub linear struct Store { priv fd: i32, priv end: u64, priv entries: Vec<Entry>, priv index: Vec<u64>, priv owner: u64, priv generation: u64, priv recovery: RecoveryStats, priv poisoned: bool }
+pub linear struct Store { priv fd: i32, priv end: u64, priv entries: Vec<Entry>, priv index: Vec<u64>, priv owner: u64, priv generation: u64, priv recovery: RecoveryStats, priv poisoned: bool, priv readonly: bool }
 pub fn Batch.new() -> Batch { Batch { bytes: [0u8; 16384], len: 0, count: 0 } }
 priv fn put32(mut b: [u8], p: u64, n: u64) {
  for i in 0..4 { b[p+i] = ((n >> (8*i)) & 255).to_u8() }
@@ -131,9 +131,13 @@ priv fn lower(db: Store, key: [u8]) -> u64 {
 // Simulate key presence in batch order without allocating a second index.
 // Earlier operations on the same key override the current store state.
 priv fn fits(db: Store, data: [u8], count: u64) -> bool {
+ fits_limit(db,data,count,MAX_KEYS)
+}
+priv fn fits_limit(db: Store, data: [u8], count: u64, limit: u64) -> bool {
  let p = 0u64
  let total = db.index.len()
- if count <= MAX_KEYS-total { return true }
+ if total > limit { return false }
+ if count <= limit-total { return true }
  for _ in 0..count {
   let k = get32(data,p)
   let v = get32(data,p+4)
@@ -152,7 +156,7 @@ priv fn fits(db: Store, data: [u8], count: u64) -> bool {
    if present { total -= 1 }
   } else {
    if !present { total += 1 }
-   if total > MAX_KEYS { return false }
+   if total > limit { return false }
   }
   p += 8+k
   if v != 0xffffffff { p += v }
@@ -203,8 +207,31 @@ priv fn same_file(fd: i32, other: i32) -> bool needs { Native } {
 pub fn open(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
  open_flags(-100,path, false)?
 }
+/// Open a complete replayable file without repairing or writing it.
+pub fn open_readonly(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ open_mode(-100,path,false,true)?
+}
 pub fn create(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
  open_flags(-100,path, true)?
+}
+priv enum Frame { End, Torn, Data { len: u64, count: u64 } }
+// All readers use the same structural validation before interpreting a batch.
+priv fn scan_frame(fd: i32, offset: u64, mut payload: [u8]) -> Frame needs { Native } fails { Error } {
+ let header = [0u8;16]
+ let n = read_up_to(fd,offset,mut header)
+ if n < 0 { fail Error.Io }
+ if n == 0 { return .End }
+ if n < 16 { return .Torn }
+ if get32(header,0) != 0x31545342 { fail Error.Corrupt }
+ let len = get32(header,4)
+ let count = get32(header,8)
+ if len > CAP || len > payload.len() || count == 0 || count > len/9 ||
+  offset > 0x7fffffffffffffff-16-len { fail Error.Corrupt }
+ let got = read_up_to(fd,offset+16,mut payload[0..len])
+ if got < 0 { fail Error.Io }
+ if got.to_u64() < len { return .Torn }
+ if crc(payload[0..len]) != get32(header,12) || !valid(payload[0..len],count) { fail Error.Corrupt }
+ .Data { len, count }
 }
 /// Create under a caller-owned trusted directory and persist its new entry.
 pub fn create_at(directory_fd: i32, path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
@@ -220,7 +247,7 @@ priv fn open_flags(dir: i32, path: std.ffi.CStr, exclusive: bool) -> Store needs
  open_mode(dir,path,exclusive,false)?
 }
 priv fn open_mode(dir: i32, path: std.ffi.CStr, exclusive: bool, readonly: bool) -> Store needs { Native } fails { Error } {
- let flags = if exclusive { 0x800c2 } else if readonly { 0x80000 } else { 0x80042 }
+ let flags = if exclusive { 0x800c2 } else if readonly { 0xa0000 } else { 0x80042 }
  let fd = Native.open(257,dir.to_i64(),path,flags,384).to_i32()
  if fd < 0 { fail Error.Io }
  if Native.lock(73,fd,6) != 0 { let _ = Native.close(3,fd); fail Error.Busy }
@@ -231,34 +258,21 @@ priv fn open_mode(dir: i32, path: std.ffi.CStr, exclusive: bool, readonly: bool)
  let matches_path = same_file(fd,current)
  let _ = Native.close(3,current)
  if !matches_path { let _ = Native.close(3,fd); fail Error.Busy }
- let db = Store { fd, end: 0, entries: [], index: [], owner: std.sync.next_unique_id(), generation: 0, recovery: RecoveryStats { frames: 0, valid_bytes: 0, recovered_tail: false }, poisoned: false }
- let header = [0u8;16]
+ let db = Store { fd, end: 0, entries: [], index: [], owner: std.sync.next_unique_id(), generation: 0, recovery: RecoveryStats { frames: 0, valid_bytes: 0, recovered_tail: false }, poisoned: false, readonly }
  let payload = [0u8;16384]
  loop {
-  let n = read_up_to(fd,db.end,mut header)
-  if n == 0 { break }
-  if n < 0 { let _ = try close(move db); fail Error.Io }
-  if n < 16 {
+  let frame = match try scan_frame(fd,db.end,mut payload) {
+   .Ok(f) => f,
+   .Err(e) => { let _ = try close(move db); fail e },
+  }
+  if frame is .End { break }
+  if frame is .Torn {
    if readonly { let _ = try close(move db); fail Error.Corrupt }
    db.recovery.recovered_tail = true
    if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
    break
   }
-  if get32(header,0) != 0x31545342 { let _ = try close(move db); fail Error.Corrupt }
-  let len = get32(header,4)
-  let count = get32(header,8)
-  if len > CAP || count == 0 || count > len / 9 || db.end > 0x7fffffffffffffff - 16 - len { let _ = try close(move db); fail Error.Corrupt }
-  let got = read_up_to(fd,db.end+16,mut payload[0..len])
-  if got < 0 { let _ = try close(move db); fail Error.Io }
-  if got.to_u64() < len {
-   if readonly { let _ = try close(move db); fail Error.Corrupt }
-   db.recovery.recovered_tail = true
-   if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
-   break
-  }
-  if crc(payload[0..len]) != get32(header,12) || !valid(payload[0..len],count) {
-   let _ = try close(move db); fail Error.Corrupt
-  }
+  let .Data { len, count } = frame else { let _ = try close(move db); fail Error.Corrupt }
   if !fits(db,payload[0..len],count) { let _ = try close(move db); fail Error.Bounds }
   apply(mut db,payload[0..len],count,db.end+16)
   db.end += 16+len
@@ -275,6 +289,7 @@ pub fn commit(mut db: Store, b: Batch) needs { Native } fails { Error } {
 priv fn commit_at_fault(mut db: Store, b: Batch, write_budget: u64, fail_sync: bool)
  needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
+ if db.readonly { fail Error.Invalid }
  if b.count == 0 { return }
  if db.end > 0x7fffffffffffffff - 16 - b.len { fail Error.Bounds }
  if !fits(db,b.bytes[0..b.len],b.count) { fail Error.Bounds }
@@ -314,7 +329,7 @@ pub fn get(db: Store, key: [u8], mut dst: [u8]) -> Option<u64> needs { Native } 
  .Some(span.size)
 }
 pub fn close(move db: Store) needs { Native } fails { Error } {
- let Store { fd, end: _, entries: _, index: _, owner: _, generation: _, recovery: _, poisoned: _ } = move db
+ let Store { fd, .. } = move db
  if Native.close(3,fd) != 0 { fail Error.Io }
 }
 
@@ -357,6 +372,10 @@ priv fn snapshot_at(db: Store, dir: i32, path: std.ffi.CStr) -> Store needs { Na
 // descriptor so relative, absolute and cross-filesystem paths are covered.
 priv fn snapshot_at_budget(db: Store, dir: i32, path: std.ffi.CStr, ceiling: u64)
  -> Store needs { Native } fails { Error } {
+ snapshot_injected(db,dir,path,ceiling,0)?
+}
+priv fn snapshot_injected(db: Store, dir: i32, path: std.ffi.CStr, ceiling: u64, fault: u32)
+ -> Store needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
  let planned = snapshot_size(db)?
  let target = open_flags(dir,path,true)?
@@ -380,16 +399,25 @@ priv fn snapshot_at_budget(db: Store, dir: i32, path: std.ffi.CStr, ceiling: u64
   if !e.live { continue }
   if !read_exact(db.fd,e.offset,mut value[0..e.size]) { ok = false; break }
   if !batch.put(e.key[0..e.len],value[0..e.size]) {
-   if (try commit(mut target,batch)).is_err() { ok = false; break }
+   if (try snapshot_commit(mut target,batch,fault)).is_err() { ok = false; break }
    batch = Batch.new()
    if !batch.put(e.key[0..e.len],value[0..e.size]) { ok = false; break }
   }
  }
- if ok && (try commit(mut target,batch)).is_err() { ok = false }
+ if ok && (try snapshot_commit(mut target,batch,fault)).is_err() { ok = false }
  if target.end != planned { ok = false }
  if Native.sync(74,target.fd) != 0 { ok = false }
- if !ok { let _ = try close(move target); fail Error.Io }
+ if !ok {
+  let _ = try close(move target)
+  if fault != 0 { let _ = Native.unlink(263,dir.to_i64(),path,0) }
+  fail Error.Io
+ }
  move target
+}
+priv fn snapshot_commit(mut target: Store, batch: Batch, fault: u32) needs { Native } fails { Error } {
+ if fault == 2 { commit_at_fault(mut target,batch,1,false)? }
+ else if fault == 3 { commit_at_fault(mut target,batch,0xffffffffffffffffu64,true)? }
+ else { commit(mut target,batch)? }
 }
 pub fn remove(path: std.ffi.CStr) needs { Native } fails { Error } {
  if Native.unlink(263,-100,path,0) != 0 { fail Error.Io }
@@ -402,23 +430,53 @@ pub fn verify(path: std.ffi.CStr) -> Verification needs { Native } fails { Error
  if fd < 0 { fail Error.Io }
  defer { let _ = Native.close(3,fd) }
  let result = Verification { frames: 0, bytes: 0, incomplete_tail: false }
- let header = [0u8;16]
  let payload = [0u8;16384]
  loop {
-  let n = read_up_to(fd,result.bytes,mut header)
-  if n < 0 { fail Error.Io }
-  if n == 0 { return result }
-  if n < 16 { result.incomplete_tail = true; return result }
-  if get32(header,0) != 0x31545342 { fail Error.Corrupt }
-  let len = get32(header,4)
-  let count = get32(header,8)
-  if len > CAP || count == 0 || count > len/9 || result.bytes > 0x7fffffffffffffff-16-len { fail Error.Corrupt }
-  let got = read_up_to(fd,result.bytes+16,mut payload[0..len])
-  if got < 0 { fail Error.Io }
-  if got.to_u64() < len { result.incomplete_tail = true; return result }
-  if crc(payload[0..len]) != get32(header,12) || !valid(payload[0..len],count) { fail Error.Corrupt }
+  let frame = scan_frame(fd,result.bytes,mut payload)?
+  if frame is .End { return result }
+  if frame is .Torn { result.incomplete_tail = true; return result }
+  let .Data { len, count: _ } = frame else { fail Error.Corrupt }
   result.bytes += 16+len
   result.frames += 1
+ }
+ result
+}
+
+/// A read-only replay check includes ordered live-key capacity. A complete
+/// result means the file was structurally valid and replayable at this version.
+pub enum ReplayStatus { Complete, Torn, Corrupt, Capacity, Io }
+pub struct ReplayCheck {
+ pub status: ReplayStatus, pub frames: u64, pub valid_bytes: u64,
+ pub failing_offset: u64, pub live_keys: u64
+}
+pub fn replay_check(path: std.ffi.CStr) -> ReplayCheck needs { Native } fails { Error } {
+ replay_check_at(-100,path)?
+}
+priv fn replay_check_at(dir: i32, path: std.ffi.CStr) -> ReplayCheck needs { Native } fails { Error } {
+ let fd = Native.open(257,dir.to_i64(),path,0x80000,0).to_i32()
+ if fd < 0 { fail Error.Io }
+ if Native.lock(73,fd,5) != 0 { let _ = Native.close(3,fd); fail Error.Busy }
+ let db = Store { fd, end: 0, entries: [], index: [], owner: std.sync.next_unique_id(),
+  generation: 0, recovery: RecoveryStats { frames: 0, valid_bytes: 0, recovered_tail: false }, poisoned: false, readonly: true }
+ defer { let _ = try close(move db) }
+ let result = ReplayCheck { status: .Complete, frames: 0, valid_bytes: 0, failing_offset: 0, live_keys: 0 }
+ let payload = [0u8;16384]
+ loop {
+  result.failing_offset = db.end
+  let frame = match try scan_frame(fd,db.end,mut payload) {
+   .Ok(f) => f,
+   .Err(Error.Corrupt) => { result.status = .Corrupt; return result },
+   .Err(_) => { result.status = .Io; return result },
+  }
+  if frame is .End { return result }
+  if frame is .Torn { result.status = .Torn; return result }
+  let .Data { len, count } = frame else { result.status = .Corrupt; return result }
+  if !fits(db,payload[0..len],count) { result.status = .Capacity; return result }
+  apply(mut db,payload[0..len],count,db.end+16)
+  db.end += 16+len
+  result.frames += 1
+  result.valid_bytes = db.end
+  result.live_keys = db.index.len()
  }
  result
 }
@@ -473,8 +531,67 @@ pub fn restore(source: std.ffi.CStr, destination: std.ffi.CStr) needs { Native }
  result?
  closed?
 }
+// Only the caller-controlled directory is trusted. Reject empty, dot, dot-dot,
+// slash-containing and overlong names before invoking any path operation.
+priv fn simple_name(name: std.ffi.CStr) -> bool needs { std.Unsafe } {
+ let base = name.as_ptr()
+ let first = std.ffi.Ptr.from_raw<u8>(base).read()
+ if first == 0 || first == 47 { return false }
+ for i in 1u64..256u64 {
+  let b = std.ffi.Ptr.from_raw<u8>(base+i).read()
+  if b == 47 { return false }
+  if b == 0 {
+   if first == 46 && i == 1 { return false }
+   if first == 46 && i == 2 && std.ffi.Ptr.from_raw<u8>(base+1).read() == 46 { return false }
+   return true
+  }
+ }
+ false
+}
+/// Restore to a new name in a trusted directory. The caller must exclusively
+/// control the directory and all three names. Existing names are never replaced.
+pub fn restore_publish(directory_fd: i32, source: std.ffi.CStr, temporary: std.ffi.CStr,
+ destination: std.ffi.CStr) needs { Native, std.Unsafe } fails { Error } {
+ restore_publish_fault(directory_fd,source,temporary,destination,0)?
+}
+priv fn restore_publish_fault(dir: i32, source: std.ffi.CStr, temporary: std.ffi.CStr,
+ destination: std.ffi.CStr, fault: u32) needs { Native, std.Unsafe } fails { Error } {
+ if dir < 0 || !simple_name(source) || !simple_name(temporary) || !simple_name(destination) { fail Error.Invalid }
+ let db = open_mode(dir,source,false,true)?
+ if fault == 1 { let _ = try close(move db); fail Error.Io }
+ let snapshot = try snapshot_injected(db,dir,temporary,0xffffffffffffffffu64,
+  if fault == 2 || fault == 3 { fault } else { 0 })
+ let source_closed = try close(move db)
+ let target = match snapshot {
+  .Ok(s) => s,
+  .Err(e) => { let _ = source_closed; fail e },
+ }
+ let closed = try close(move target)
+ if source_closed.is_err() || closed.is_err() {
+  let _ = Native.unlink(263,dir.to_i64(),temporary,0)
+  fail Error.Io
+ }
+ let checked = try replay_check_at(dir,temporary)
+ if !(checked is .Ok(ReplayCheck { status: .Complete, .. })) {
+  let _ = Native.unlink(263,dir.to_i64(),temporary,0)
+  fail Error.Corrupt
+ }
+ if fault == 4 || Native.rename(316,dir,temporary,dir,destination,1) != 0 {
+  let _ = Native.unlink(263,dir.to_i64(),temporary,0)
+  fail Error.Io
+ }
+ // Own a duplicate for the post-rename sync/close boundary. The caller's
+ // directory descriptor remains valid even when cleanup fails.
+ let publication_dir = Native.lock(32,dir,0).to_i32()
+ if publication_dir < 0 { fail Error.PublishedUnsynced }
+ let synced = fault != 5 && Native.sync(74,publication_dir) == 0
+ let closed = Native.close(3,publication_dir) == 0 && fault != 6
+ if !synced || !closed { fail Error.PublishedUnsynced }
+}
 /// Number of currently indexed keys.
 pub fn count(db: Store) -> u64 { db.index.len() }
+/// Logical log length, including frame headers and superseded records.
+pub fn log_bytes(db: Store) -> u64 { db.end }
 
 /// Publication succeeded in either case. A failed directory sync leaves
 /// persistence across power loss uncertain, while the handle follows the new file.
@@ -507,6 +624,7 @@ pub fn replace_compacted(mut db: Store, path: std.ffi.CStr, temporary: std.ffi.C
 priv fn replace_at_fault(mut db: Store, path: std.ffi.CStr, temporary: std.ffi.CStr, directory_fd: i32, fault: u32)
  -> Replacement needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
+ if db.readonly { fail Error.Invalid }
  if directory_fd < 0 { fail Error.Invalid }
  let current = Native.open(257,directory_fd.to_i64(),path,0x80000,0).to_i32()
  if current < 0 { fail Error.Io }

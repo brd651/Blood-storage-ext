@@ -1,4 +1,14 @@
-# Blood storage 1.2.0
+# Blood storage 1.3.0
+
+Separate structural verification from capacity-aware read-only replay.
+Add `open_readonly`, directory-relative restore with no replacement and
+directory sync, mixed workload and recovery tools. Fix ticket selection
+at the unsigned generation limit.
+
+Existing BST1 files retain their format. Use `replay_check` before relying
+on a backup. Treat `PublishedUnsynced` as a visible result with uncertain
+durability and reconcile before retrying. Follow the
+[qualification procedure](docs/qualification.md) for deployment testing.
 
 [Release changes](CHANGELOG.md) · [Verification and rollback](docs/release.md) · [Reporting issues](SECURITY.md)
 
@@ -34,6 +44,21 @@ modifying the file and reports the valid prefix and incomplete-tail status.
 CRC-32 detects accidental damage and provides no authentication.
 
 ## Backups
+
+`verify` checks frame structure and checksums. `replay_check` also applies
+ordered operations to a read-only in-memory index, reporting Complete, Torn,
+Corrupt, Capacity or Io with the last valid byte position and live key count.
+It takes a shared lock and does not repair the source. A Complete result
+establishes replayability under this build's capacity limits. `open_readonly`
+opens a complete file without repairing it and rejects mutations.
+
+`restore_publish` accepts an open trusted directory descriptor and three
+simple names for the source, temporary and destination. It opens the source
+read-only, writes and syncs an exclusive snapshot, reopens it for replay
+validation, publishes with no replacement and syncs the directory. The caller
+must exclusively control the directory and names. PublishedUnsynced means
+the destination may be visible and its durability needs reconciliation.
+Inspect it before retrying. Failed operations can leave a temporary file.
 
 Compact and checkpoint write a new exclusively created file containing
 live keys. Restore verifies a backup and copies it to a new exclusive file.
@@ -131,7 +156,7 @@ published file and directory durability.
 
 ## Release checks
 
-Run `make qualify` to build and check the 1.2.0 artifacts. See the
+Run `make qualify` to build and check the 1.3.0 artifacts. See the
 [compatibility and validation notes](docs/validation.md) for migration,
 optional test dependencies and known limits. The
-[API snapshot](docs/api-1.2.txt) records the package grants and declarations.
+[API snapshot](docs/api-1.3.txt) records the package grants and declarations.

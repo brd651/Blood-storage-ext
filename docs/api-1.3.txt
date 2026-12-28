@@ -1,0 +1,66 @@
+Package { name: "blood_storage", version: "*", ffi: Ffi { symbols: ["syscall"] } }
+blood_storage.Batch | @derive(Copy) pub struct Batch { priv bytes: [u8; 16384], priv len: u64, priv count: u64 }
+blood_storage.Batch.delete | pub fn Batch.delete(mut b: Batch, key: [u8]) -> bool
+blood_storage.Batch.new | pub fn Batch.new() -> Batch
+blood_storage.Batch.put | pub fn Batch.put(mut b: Batch, key: [u8], value: [u8]) -> bool
+blood_storage.Cursor | pub struct Cursor { priv slot: u64, priv owner: u64, priv generation: u64, priv prefix: [u8;128], priv prefix_len: u64, priv stop: u64 }
+blood_storage.Error | @derive(Copy) pub enum Error { Io, Busy, Corrupt, Invalid, Bounds, Poisoned, NoSpace, Uncertain, PublishedUnsynced }
+blood_storage.MAX_KEYS | pub const MAX_KEYS: u64 = 65536
+blood_storage.Native | pub shareable extern service Native { fn open(n: i64, dir: i64, path: std.ffi.CStr, flags: i32, mode: u32) -> i64 = "syscall" fn close(n: i64, fd: i32) -> i64 = "syscall" fn read(n: i64, fd: i32, @ptr mut data: [u8], len: u64, offset: i64) -> i64 = "syscall" fn write(n: i64, fd: i32, @ptr data: [u8], len: u64, offset: i64) -> i64 = "syscall" fn sync(n: i64, fd: i32) -> i64 = "syscall" fn truncate(n: i64, fd: i32, size: i64) -> i64 = "syscall" fn lock(n: i64, fd: i32, flags: i32) -> i64 = "syscall" fn statfs(n: i64, fd: i32, @ptr mut data: [u8]) -> i64 = "syscall" fn stat(n: i64, fd: i32, @ptr mut data: [u8]) -> i64 = "syscall" fn rename(n: i64, olddir: i32, old: std.ffi.CStr, newdir: i32, new: std.ffi.CStr, flags: u32) -> i64 = "syscall" fn unlink(n: i64, dir: i64, path: std.ffi.CStr, flags: i32) -> i64 = "syscall" }
+blood_storage.ReadKey | @derive(Copy) pub struct ReadKey { priv bytes: [u8;128], priv len: u64 }
+blood_storage.ReadResult | pub enum ReadResult { Missing, Found { offset: u64, len: u64 } }
+blood_storage.ReadSpan | pub struct ReadSpan { pub fd: i32, pub offset: u64, pub size: u64 }
+blood_storage.RecoveryStats | @derive(Copy) pub struct RecoveryStats { pub frames: u64, pub valid_bytes: u64, pub recovered_tail: bool }
+blood_storage.Replacement | pub enum Replacement { Synced, PublishedUnsynced }
+blood_storage.ReplayCheck | pub struct ReplayCheck { pub status: ReplayStatus, pub frames: u64, pub valid_bytes: u64, pub failing_offset: u64, pub live_keys: u64 }
+blood_storage.ReplayStatus | pub enum ReplayStatus { Complete, Torn, Corrupt, Capacity, Io }
+blood_storage.Store | pub linear struct Store { priv fd: i32, priv end: u64, priv entries: Vec<Entry>, priv index: Vec<u64>, priv owner: u64, priv generation: u64, priv recovery: RecoveryStats, priv poisoned: bool, priv readonly: bool }
+blood_storage.Verification | pub struct Verification { pub frames: u64, pub bytes: u64, pub incomplete_tail: bool }
+blood_storage.available_bytes | pub fn available_bytes(directory_fd: i32) -> u64 needs { Native } fails { Error }
+blood_storage.checkpoint | pub fn checkpoint(db: Store, path: std.ffi.CStr) needs { Native } fails { Error }
+blood_storage.close | pub fn close(move db: Store) needs { Native } fails { Error }
+blood_storage.commit | pub fn commit(mut db: Store, b: Batch) needs { Native } fails { Error }
+blood_storage.compact | pub fn compact(db: Store, destination: std.ffi.CStr) needs { Native } fails { Error }
+blood_storage.count | pub fn count(db: Store) -> u64
+blood_storage.create | pub fn create(path: std.ffi.CStr) -> Store needs { Native } fails { Error }
+blood_storage.create_at | pub fn create_at(directory_fd: i32, path: std.ffi.CStr) -> Store needs { Native } fails { Error }
+blood_storage.cursor | pub fn cursor(db: Store) -> Cursor
+blood_storage.get | pub fn get(db: Store, key: [u8], mut dst: [u8]) -> Option<u64> needs { Native } fails { Error }
+blood_storage.get_many | pub fn get_many(db: Store, keys: [ReadKey], mut out: [u8]) -> Vec<ReadResult> needs { Native } fails { Error }
+blood_storage.locate | pub fn locate(db: Store, key: [u8]) -> Option<ReadSpan> needs { Native } fails { Error }
+blood_storage.log_bytes | pub fn log_bytes(db: Store) -> u64
+blood_storage.next | pub fn next(db: Store, mut it: Cursor, mut key: [u8], mut value: [u8]) -> Option<(u64,u64)> needs { Native } fails { Error }
+blood_storage.open | pub fn open(path: std.ffi.CStr) -> Store needs { Native } fails { Error }
+blood_storage.open_readonly | pub fn open_readonly(path: std.ffi.CStr) -> Store needs { Native } fails { Error }
+blood_storage.prefix_cursor | pub fn prefix_cursor(db: Store, prefix: [u8]) -> Cursor fails { Error }
+blood_storage.publish_backup | pub fn publish_backup(db: Store, temporary: std.ffi.CStr, destination: std.ffi.CStr, directory_fd: i32) needs { Native } fails { Error }
+blood_storage.range_cursor | pub fn range_cursor(db: Store, lower_key: [u8], upper_key: [u8]) -> Cursor fails { Error }
+blood_storage.read_key | pub fn read_key(key: [u8]) -> ReadKey fails { Error }
+blood_storage.recovery_stats | pub fn recovery_stats(db: Store) -> RecoveryStats
+blood_storage.remove | pub fn remove(path: std.ffi.CStr) needs { Native } fails { Error }
+blood_storage.replace_compacted | pub fn replace_compacted(mut db: Store, path: std.ffi.CStr, temporary: std.ffi.CStr, directory_fd: i32) -> Replacement needs { Native } fails { Error }
+blood_storage.replay_check | pub fn replay_check(path: std.ffi.CStr) -> ReplayCheck needs { Native } fails { Error }
+blood_storage.restore | pub fn restore(source: std.ffi.CStr, destination: std.ffi.CStr) needs { Native } fails { Error }
+blood_storage.restore_publish | pub fn restore_publish(directory_fd: i32, source: std.ffi.CStr, temporary: std.ffi.CStr, destination: std.ffi.CStr) needs { Native, std.Unsafe } fails { Error }
+blood_storage.snapshot_size | pub fn snapshot_size(db: Store) -> u64 fails { Error }
+blood_storage.verify | pub fn verify(path: std.ffi.CStr) -> Verification needs { Native } fails { Error }
+adapters/runtime | @derive(Copy) pub enum WriteOutcome { Committed, Replaced, PublishedUnsynced, Failed { error: blood_storage.Error }, Cancelled }
+adapters/runtime | @derive(Copy, std.Eq) pub struct WriteTicket { priv owner: u64, priv generation: u64, priv slot: u64 }
+adapters/runtime | Package { name: "blood_storage_runtime", version: "*" caps: [.Scheduler], ffi: Ffi {} deps: [ Dep { name: "blood_storage", source: .Path { path: "../../packages/storage" }, allow_ffi: true }, Dep { name: "brt_blocking", caps: [.Scheduler], source: .Path { path: "../../../blood-runtime/packages/blocking" }, allow_ffi: true } ] }
+adapters/runtime | pub enum WriterError { Invalid, Full, Closed, Stale }
+adapters/runtime | pub fn Pending.matches(pending: Pending, completion: brt_blocking.Completion) -> bool
+adapters/runtime | pub fn WriterQueue.cancel_wait(mut q: WriterQueue, t: WriteTicket) -> bool
+adapters/runtime | pub fn WriterQueue.dispatch(mut q: WriterQueue) -> Option<WriteCommand>
+adapters/runtime | pub fn WriterQueue.drained(q: WriterQueue) -> bool
+adapters/runtime | pub fn WriterQueue.finish(mut q: WriterQueue, ticket: WriteTicket, outcome: WriteOutcome) -> bool
+adapters/runtime | pub fn WriterQueue.new(capacity: u64) -> WriterQueue fails { WriterError }
+adapters/runtime | pub fn WriterQueue.stop(mut q: WriterQueue)
+adapters/runtime | pub fn WriterQueue.submit_commit(mut q: WriterQueue, batch: blood_storage.Batch) -> WriteTicket fails { WriterError }
+adapters/runtime | pub fn WriterQueue.submit_replace(mut q: WriterQueue) -> WriteTicket fails { WriterError }
+adapters/runtime | pub fn WriterQueue.take(mut q: WriterQueue) -> Option<WriteCompletion>
+adapters/runtime | pub fn execute(command: WriteCommand, mut store: blood_storage.Store, path: std.ffi.CStr, temporary: std.ffi.CStr, directory_fd: i32) -> WriteOutcome needs { blood_storage.Native }
+adapters/runtime | pub fn submit(client: brt_blocking.Client, store: blood_storage.Store, key: [u8]) -> Option<Pending> needs { blood_storage.Native, brt_blocking.Native, std.Unsafe } fails { blood_storage.Error, brt_blocking.Error }
+adapters/runtime | pub struct Pending { pub ticket: brt_blocking.Ticket, pub size: u64 }
+adapters/runtime | pub struct WriteCommand { pub ticket: WriteTicket, priv kind: u32, priv batch: blood_storage.Batch }
+adapters/runtime | pub struct WriteCompletion { pub ticket: WriteTicket, pub abandoned: bool, pub outcome: WriteOutcome }
+adapters/runtime | pub struct WriterQueue { priv owner: u64, priv generation: u64, priv slots: Vec<Slot>, priv closing: bool, priv active: bool }
