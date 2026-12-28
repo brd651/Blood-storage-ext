@@ -63,6 +63,8 @@ test "recovery truncates incomplete frames and preserves committed batches" {
   assert Native.close(3,fd) == 0
   let recovered = open(path)?
   let value = [0u8;8]
+  let stats = recovery_stats(recovered)
+  assert stats.frames == 1 && stats.valid_bytes == end && stats.recovered_tail
   assert recovered.end == end
   assert (try get(recovered,b"left",mut value)) is .Ok(.Some(3))
   assert value[0..3] == b"one"
@@ -157,5 +159,194 @@ test "batch replay publishes all operations together" {
   assert value[0..3] == b"old"
   assert (try get(recovered,b"b",mut value)) is .Ok(.None)
   close(move recovered)?
+ }
+}
+
+test "sorted index cursor verifier and compact restore" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-index-test.log"
+  let backup = c"/tmp/blood-storage-index-backup.log"
+  let restored = c"/tmp/blood-storage-index-restored.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  let b = Batch.new()
+  assert b.put(b"z",b"last")
+  assert b.put(b"a",b"first")
+  assert b.put(b"m",b"middle")
+  commit(mut db,b)?
+  let edit = Batch.new()
+  assert edit.delete(b"m")
+  commit(mut db,edit)?
+  assert count(db) == 2
+  let it = cursor(db)
+  let key = [0u8;128]
+  let value = [0u8;4096]
+  assert (try next(db,mut it,mut key,mut value)) is .Ok(.Some((1,5)))
+  assert key[0] == 97
+  assert (try next(db,mut it,mut key,mut value)) is .Ok(.Some((1,4)))
+  assert key[0] == 122
+  assert (try next(db,mut it,mut key,mut value)) is .Ok(.None)
+  compact(db,backup)?
+  defer { let _ = try remove(backup) }
+  let info = verify(backup)?
+  assert info.frames == 2 && !info.incomplete_tail
+  restore(backup,restored)?
+  defer { let _ = try remove(restored) }
+  let copy = open(restored)?
+  assert count(copy) == 2
+  close(move copy)?
+ }
+}
+
+test "batch operations agree with a reference map" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-model-test.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  let present = [false;16]
+  let expected = [0u8;16]
+  for round in 0u64..100u64 {
+   let slot = (round*7+3)%16
+   let key = [slot.to_u8()]
+   let b = Batch.new()
+   if round%3 == 0 {
+    assert b.delete(key)
+    present[slot] = false
+   } else {
+    assert b.put(key,[round.to_u8()])
+    present[slot] = true
+    expected[slot] = round.to_u8()
+   }
+   commit(mut db,b)?
+   for i in 0u64..16u64 {
+    let out = [0u8;1]
+    let result = get(db,[i.to_u8()],mut out)?
+    if present[i] { assert result is .Some(1); assert out[0] == expected[i] }
+    else { assert result is .None }
+   }
+  }
+ }
+}
+
+test "atomic replacement retains writer lock and supports later commits" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-replace-test.log"
+  let tmp = c"/tmp/blood-storage-replace-temp.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  defer { let _ = try remove(tmp) }
+  let b = Batch.new()
+  assert b.put(b"k",b"old")
+  commit(mut db,b)?
+  let b2 = Batch.new()
+  assert b2.put(b"k",b"new")
+  commit(mut db,b2)?
+  let dir = Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = Native.close(3,dir) }
+  assert available_bytes(dir)? > 0
+  let outcome = replace_compacted(mut db,c"blood-storage-replace-test.log",c"blood-storage-replace-temp.log",dir)?
+  assert outcome is .Synced
+  match try open(path) { .Err(_) => (), .Ok(unexpected) => { let _ = try close(move unexpected); assert false } }
+  let b3 = Batch.new()
+  assert b3.put(b"next",b"value")
+  commit(mut db,b3)?
+  let out = [0u8;8]
+  assert (try get(db,b"next",mut out)) is .Ok(.Some(5))
+ }
+}
+
+test "prefix scans and ordered batch reads reject foreign or stale cursors" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-prefix-test.log"
+  let other = c"/tmp/blood-storage-prefix-other.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  let db2 = create(other)?
+  defer { let _ = try close(move db2) }
+  defer { let _ = try remove(other) }
+  let b = Batch.new()
+  assert b.put(b"ab2",b"two")
+  assert b.put(b"ab1",b"one")
+  assert b.put(b"ac",b"other")
+  commit(mut db,b)?
+  let it = prefix_cursor(db,b"ab")?
+  let key = [0u8;128]
+  let value = [0u8;32]
+  assert (try next(db2,mut it,mut key,mut value)).is_err()
+  assert (try next(db,mut it,mut key,mut value)) is .Ok(.Some((3,3)))
+  assert key[0..3] == b"ab1"
+  assert (try next(db,mut it,mut key,mut value)) is .Ok(.Some((3,3)))
+  assert key[0..3] == b"ab2"
+  assert (try next(db,mut it,mut key,mut value)) is .Ok(.None)
+  let keys = [read_key(b"ab2")?,read_key(b"missing")?,read_key(b"ab2")?]
+  let results = get_many(db,keys,mut value)?
+  assert results.len() == 3
+  assert results[0] is .Found { offset: 0, len: 3 }
+  assert results[1] is .Missing
+  assert results[2] is .Found { offset: 3, len: 3 }
+  assert value[0..6] == b"twotwo"
+  let edit = Batch.new()
+  assert edit.put(b"ab3",b"three")
+  commit(mut db,edit)?
+  assert (try next(db,mut it,mut key,mut value)).is_err()
+ }
+}
+
+test "write failure reports an uncertain commit and poisons the handle" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-write-failure.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  let readonly = Native.open(257,-100,path,0x80000,0).to_i32()
+  assert readonly >= 0
+  let old = db.fd
+  db.fd = readonly
+  let _ = Native.close(3,old)
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  assert (try commit(mut db,b)) is .Err(Error.Uncertain)
+  assert (try commit(mut db,b)) is .Err(Error.Poisoned)
+ }
+}
+
+test "backup publication resolves names relative to the directory descriptor" {
+ provide { Native } {
+  let db = create(c"/tmp/blood-storage-publish-source.log")?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(c"/tmp/blood-storage-publish-source.log") }
+  defer { let _ = try remove(c"/tmp/blood-storage-publish-temp.log") }
+  defer { let _ = try remove(c"/tmp/blood-storage-publish-dest.log") }
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  commit(mut db,b)?
+  let dir = Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+  assert dir >= 0
+  defer { let _ = Native.close(3,dir) }
+  publish_backup(db,c"blood-storage-publish-temp.log",c"blood-storage-publish-dest.log",dir)?
+  let fd = Native.open(257,dir.to_i64(),c"blood-storage-publish-dest.log",0x80000,0).to_i32()
+  assert fd >= 0
+  defer { let _ = Native.close(3,fd) }
+ }
+}
+
+test "recovery statistics describe opening and remain stable after commits" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-recovery-stats.log"
+  let db = create(path)?
+  defer { let _ = try close(move db) }
+  defer { let _ = try remove(path) }
+  let before = recovery_stats(db)
+  assert before.frames == 0 && before.valid_bytes == 0 && !before.recovered_tail
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  commit(mut db,b)?
+  let after = recovery_stats(db)
+  assert after.frames == 0 && after.valid_bytes == 0 && !after.recovered_tail
  }
 }

@@ -1,39 +1,110 @@
-# Blood storage
+# Blood storage 1.0.0
 
-A native Blood, Linux x86-64 append-only key/value store. The library uses
-the Linux syscall entry point and has no third-party dependencies. One writer
-holds an exclusive nonblocking file lock. Keys are limited to 128 bytes and
-values to 4096 bytes. A batch holds up to 16384 encoded bytes.
+A Linux x86-64 single-writer embedded key/value store written in Blood.
+Use Blood 0.0.25 and its matching standard library, Clang 21 and GNU Make.
+Set BLOOD and BLOOD_CC to absolute paths when needed. The Linux syscall ABI
+is used directly through the native Blood FFI. No external database is required.
 
-Open a store, populate a Batch, and commit it. A commit writes a checksummed
-transaction frame and calls fsync before publishing its index changes. Opening
-replays frames into an in-memory key index. Incomplete trailing frames are
-truncated and synced. Complete invalid frames cause a corruption error.
-A failed commit poisons the handle until it is closed and reopened.
+## Use
 
-Checkpoint writes live keys to a new exclusive file and syncs each transaction.
-It leaves the original unchanged. The caller must arrange atomic publication
-and directory synchronization if replacing a production file. Failed
-checkpoints may leave a partial destination file. Close every opened handle.
-The log is intended for a single host and local filesystems with working
-flock and fsync semantics. CRC-32 detects accidental corruption only.
+Open or exclusively create a store, assemble a Batch, and commit it. Each
+commit writes a checksummed frame and calls fsync before updating the
+in-memory index. A write or sync failure returns Uncertain and poisons the handle. Close and
+reopen to resolve its outcome. Bounds rejection occurs before writing. Keys are 1–128 bytes, values up to 4096 bytes, batches
+up to 16384 encoded bytes and the index up to 65536 live keys. Capacity
+checks apply inserts and deletions in batch order. Lookups use a
+sorted index. Insertions may shift index entries.
 
-Import [`blood_storage`](packages/storage/). The [example](examples/storage/) includes the package dependency and a runnable self-check.
+Use cursor and next for lexicographic iteration. The caller supplies key and
+value buffers. A successful nonempty commit invalidates existing cursors.
+Every opened store must be closed. The exclusive flock covers the open inode.
+All writers must cooperate with locking and avoid replacing the live file.
 
-## Build on Linux x86-64
+## Format and recovery
 
-Use Blood 0.0.25 with its bundled standard library, Clang 21, GNU Make
-and coreutils. Set `BLOOD` and `BLOOD_CC` if they are outside PATH.
-`make verify` checks the workspace, runs the native tests at one thread,
-repeats them optimized at four threads with underflow guards and runs
-the release example. The example exits silently on success.
+The 16-byte little-endian frame header contains magic 0x31545342, payload
+length, operation count and IEEE CRC-32 of the payload. Each operation
+contains two little-endian 32-bit lengths followed by key and value bytes.
+Value length 0xffffffff denotes deletion. The format remains compatible
+with 0.1.0. Opening truncates an incomplete final frame and syncs the
+truncation. Complete invalid frames are rejected. Verify reads without
+modifying the file and reports the valid prefix and incomplete-tail status.
+CRC-32 detects accidental damage and provides no authentication.
 
-```sh
-make verify
-.work/storage_demo
-```
+## Backups
 
-For a separate static build, set `RUNTIME` to a local blood-runtime 1.15.0
-checkout and run `make static` with GNU binutils installed. The default
-path is `../blood-runtime`. The target links the example with the native
-Blood Linux host and checks the executable for dynamic dependencies.
+Compact and checkpoint write a new exclusively created file containing
+live keys. Restore verifies a backup and copies it to a new exclusive file.
+Publish_backup writes a temporary snapshot and uses renameat2 with
+RENAME_NOREPLACE followed by directory fsync. Supply an open directory
+descriptor and names on the same filesystem. The caller must control the
+directory and names exclusively. Publication never replaces an existing
+destination. A directory sync failure leaves publication uncertain.
+Failed snapshots may leave partial temporary files for inspection and
+cleanup. For manual replacement, acquire a maintenance lock and close all writers.
+Use `replace_compacted` for in-place compaction under the writer lock.
+
+The durability contract assumes a local filesystem and storage stack that
+honor fsync and flock. Process termination tests do not establish power-loss
+durability. Hardware, filesystem errors and crash recovery need qualification
+on the deployment system.
+
+## Build and qualification
+
+Run `make verify` for native tests and the ordinary demo. Run `make static`
+with RUNTIME pointing to the Blood-runtime 1.15.0 checkout for the native
+static host demo. The optional storage_recovery and storage_benchmark
+examples must run in an empty temporary directory. They create and remove
+files in their working directory. The recovery example terminates child
+processes before commit, after commit, after checkpoint and after backup
+publication. These boundaries do not simulate power failure inside fsync.
+The benchmark reports elapsed time for 1000 durable commits on the current
+filesystem. Compare measurements only under equivalent conditions.
+
+For in-place compaction, replace_compacted holds the old inode lock while
+creating and locking the replacement, renames it over the source, transfers
+the handle to the replacement and syncs the directory. Openers recheck inode
+identity after acquiring the lock. Supply the actual parent directory descriptor
+and exclusively controlled paths on the same filesystem. The available-space
+check is conservative and cannot reserve space. An error before rename leaves
+the original store intact and may leave a temporary file. PublishedUnsynced
+means the new file is active but directory durability is uncertain.
+
+Use prefix_cursor to scan only keys beginning with a byte prefix. Cursors
+belong to one open store and are invalid after a successful commit or
+replacement. get_many accepts up to 256 read_key values and writes packed
+results into caller storage. Results retain input order, including duplicate
+keys. Missing keys consume no space. Discard output on error.
+
+Publication and replacement resolve names using the supplied directory
+descriptor. Use simple relative names in the same trusted directory.
+The new file stays locked through rename and directory synchronization.
+A failed write or fsync during commit returns Uncertain and poisons the
+handle. Reopen and inspect the store before retrying. A rejected bounds
+check occurs before writing. Backup publication returns PublishedUnsynced
+if rename succeeded but directory sync or close failed. Live replacement
+returns PublishedUnsynced as its outcome when directory sync fails.
+
+The `recovery_stats` function reports the frames and valid bytes replayed when the handle was opened and whether an incomplete tail was repaired. Later commits leave these statistics unchanged.
+
+## Optional worker reads
+
+Add [blood_storage_runtime](adapters/runtime/) to a workspace containing
+Blood-runtime 1.15.0 with the scheduler grant. Call `submit` with a
+`brt_blocking.Client`, a store and a key. A missing key returns None.
+Use the returned ticket to route completions, then check
+`Pending.matches` before using the bytes. The runtime duplicates the
+descriptor on submission. Reads refer to the committed value at that
+instant. A pending read can temporarily extend the lifetime of the inode
+and its lock. Finish or cancel it and drain completions before reopening.
+
+The lower-level `locate` view borrows the descriptor only until the next
+mutation or close. Never close, seek, lock or write through this view.
+Commits and replacement remain synchronous.
+
+## Release checks
+
+Run `make qualify` to build and check the 1.0.0 artifacts. See the
+[compatibility and validation notes](docs/validation.md) for migration,
+optional test dependencies and known limits. The
+[core API snapshot](docs/api-1.0.txt) records the package grants and declarations.

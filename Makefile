@@ -32,3 +32,31 @@ static: check
 	readelf -lWd .work/static/$(DEMO) > .work/static/elf.txt
 	! grep -E 'INTERP|NEEDED' .work/static/elf.txt
 	cd .work/static && timeout 90 ./$(DEMO)
+
+.PHONY: api package
+api: check
+	python3 tools/release.py
+
+package:
+	$(MAKE) api
+	$(MAKE) verify
+	$(MAKE) static
+	python3 tools/release.py --bundle "$(RUNTIME)"
+
+.PHONY: migration benchmark recovery
+migration: check
+	python3 tests/migration.py
+
+benchmark recovery: check
+	mkdir -p .work
+	$(BLOOD) build storage_$@.main --release -o .work/storage_$@
+	@set -eu; dir=$$(mktemp -d); (cd "$$dir" && timeout 180 "$(CURDIR)/.work/storage_$@"); rmdir "$$dir"
+
+.PHONY: adapters
+adapters: check
+	RUNTIME="$(abspath $(RUNTIME))" python3 tests/adapter.py
+
+.PHONY: qualify
+qualify:
+	$(MAKE) package
+	$(MAKE) migration recovery benchmark adapters

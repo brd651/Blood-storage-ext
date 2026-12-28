@@ -8,13 +8,17 @@ pub extern service Native {
  fn sync(n: i64, fd: i32) -> i64 = "syscall"
  fn truncate(n: i64, fd: i32, size: i64) -> i64 = "syscall"
  fn lock(n: i64, fd: i32, flags: i32) -> i64 = "syscall"
+ fn statfs(n: i64, fd: i32, @ptr mut data: [u8]) -> i64 = "syscall"
+ fn stat(n: i64, fd: i32, @ptr mut data: [u8]) -> i64 = "syscall"
+ fn rename(n: i64, olddir: i32, old: std.ffi.CStr, newdir: i32, new: std.ffi.CStr, flags: u32) -> i64 = "syscall"
  fn unlink(n: i64, dir: i64, path: std.ffi.CStr, flags: i32) -> i64 = "syscall"
 }
-pub enum Error { Io, Busy, Corrupt, Invalid, Bounds, Poisoned }
+pub enum Error { Io, Busy, Corrupt, Invalid, Bounds, Poisoned, NoSpace, Uncertain, PublishedUnsynced }
 priv const CAP: u64 = 16384
+pub const MAX_KEYS: u64 = 65536
 pub struct Batch { priv bytes: [u8; 16384], priv len: u64, priv count: u64 }
 priv struct Entry { key: [u8; 128], len: u64, offset: u64, size: u64, live: bool }
-pub linear struct Store { priv fd: i32, priv end: u64, priv entries: Vec<Entry>, priv poisoned: bool }
+pub linear struct Store { priv fd: i32, priv end: u64, priv entries: Vec<Entry>, priv index: Vec<u64>, priv owner: u64, priv generation: u64, priv recovery: RecoveryStats, priv poisoned: bool }
 pub fn Batch.new() -> Batch { Batch { bytes: [0u8; 16384], len: 0, count: 0 } }
 priv fn put32(mut b: [u8], p: u64, n: u64) {
  for i in 0..4 { b[p+i] = ((n >> (8*i)) & 255).to_u8() }
@@ -100,6 +104,55 @@ priv fn valid(data: [u8], count: u64) -> bool {
  }
  p == data.len()
 }
+// The sorted index contains live entry slots only. Keys compare lexicographically.
+priv fn compare(e: Entry, key: [u8]) -> i32 {
+ let n = std.num.min(e.len,key.len())
+ for i in 0..n {
+  if e.key[i] < key[i] { return -1 }
+  if e.key[i] > key[i] { return 1 }
+ }
+ if e.len < key.len() { -1 } else if e.len > key.len() { 1 } else { 0 }
+}
+priv fn lower(db: Store, key: [u8]) -> u64 {
+ let lo = 0u64
+ let hi = db.index.len()
+ while lo < hi {
+  let mid = lo+(hi-lo)/2
+  if compare(db.entries[db.index[mid]],key) < 0 { lo = mid+1 } else { hi = mid }
+ }
+ lo
+}
+// Simulate key presence in batch order without allocating a second index.
+// Earlier operations on the same key override the current store state.
+priv fn fits(db: Store, data: [u8], count: u64) -> bool {
+ let p = 0u64
+ let total = db.index.len()
+ if count <= MAX_KEYS-total { return true }
+ for _ in 0..count {
+  let k = get32(data,p)
+  let v = get32(data,p+4)
+  let key = data[p+8..p+8+k]
+  let pos = lower(db,key)
+  let present = pos < db.index.len() && compare(db.entries[db.index[pos]],key) == 0
+  let q = 0u64
+  while q < p {
+   let prior_k = get32(data,q)
+   let prior_v = get32(data,q+4)
+   if prior_k == k && std.bytes.eq(data[q+8..q+8+k],key) { present = prior_v != 0xffffffff }
+   q += 8+prior_k
+   if prior_v != 0xffffffff { q += prior_v }
+  }
+  if v == 0xffffffff {
+   if present { total -= 1 }
+  } else {
+   if !present { total += 1 }
+   if total > MAX_KEYS { return false }
+  }
+  p += 8+k
+  if v != 0xffffffff { p += v }
+ }
+ true
+}
 priv fn apply(mut db: Store, data: [u8], count: u64, base: u64) {
  let p = 0u64
  for _ in 0..count {
@@ -107,9 +160,9 @@ priv fn apply(mut db: Store, data: [u8], count: u64, base: u64) {
   let v = get32(data,p+4)
   p += 8
   let key = data[p..p+k]
-  for i in 0..db.entries.len() {
-   if matches(db.entries[i],key) { db.entries[i].live = false; break }
-  }
+  let pos = lower(db,key)
+  let found = pos < db.index.len() && compare(db.entries[db.index[pos]],key) == 0
+  if found { db.entries[db.index[pos]].live = false }
   p += k
   if v != 0xffffffff {
    let e = Entry { key: [0u8;128], len: k, offset: base+p, size: v, live: true }
@@ -117,22 +170,49 @@ priv fn apply(mut db: Store, data: [u8], count: u64, base: u64) {
    let slot = db.entries.len()
    for i in 0..db.entries.len() { if !db.entries[i].live { slot = i; break } }
    if slot == db.entries.len() { db.entries.push(e) } else { db.entries[slot] = e }
+   if found { db.index[pos] = slot } else {
+    db.index.push(slot)
+    let j = db.index.len()-1
+    while j > pos { db.index[j] = db.index[j-1]; j -= 1 }
+    db.index[pos] = slot
+   }
    p += v
+  } else if found {
+   let j = pos
+   while j+1 < db.index.len() { db.index[j] = db.index[j+1]; j += 1 }
+   let kept: Vec<u64> = []
+   for i in 0..db.index.len()-1 { kept.push(db.index[i]) }
+   db.index = kept
   }
  }
 }
+// Linux x86-64 struct stat starts with device and inode as 64-bit words.
+priv fn same_file(fd: i32, other: i32) -> bool needs { Native } {
+ let a = [0u8;144]
+ let b = [0u8;144]
+ if Native.stat(5,fd,mut a) != 0 || Native.stat(5,other,mut b) != 0 { return false }
+ for i in 0u64..16u64 { if a[i] != b[i] { return false } }
+ true
+}
 pub fn open(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
- open_flags(path, false)?
+ open_flags(-100,path, false)?
 }
 pub fn create(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
- open_flags(path, true)?
+ open_flags(-100,path, true)?
 }
-priv fn open_flags(path: std.ffi.CStr, exclusive: bool) -> Store needs { Native } fails { Error } {
+priv fn open_flags(dir: i32, path: std.ffi.CStr, exclusive: bool) -> Store needs { Native } fails { Error } {
  let flags = if exclusive { 0x800c2 } else { 0x80042 }
- let fd = Native.open(257,-100,path,flags,384).to_i32()
+ let fd = Native.open(257,dir.to_i64(),path,flags,384).to_i32()
  if fd < 0 { fail Error.Io }
  if Native.lock(73,fd,6) != 0 { let _ = Native.close(3,fd); fail Error.Busy }
- let db = Store { fd, end: 0, entries: [], poisoned: false }
+ // An opener may have obtained the old inode immediately before a rename.
+ // Verify the pathname after acquiring the lock.
+ let current = Native.open(257,dir.to_i64(),path,0x80000,0).to_i32()
+ if current < 0 { let _ = Native.close(3,fd); fail Error.Io }
+ let matches_path = same_file(fd,current)
+ let _ = Native.close(3,current)
+ if !matches_path { let _ = Native.close(3,fd); fail Error.Busy }
+ let db = Store { fd, end: 0, entries: [], index: [], owner: std.sync.next_unique_id(), generation: 0, recovery: RecoveryStats { frames: 0, valid_bytes: 0, recovered_tail: false }, poisoned: false }
  let header = [0u8;16]
  let payload = [0u8;16384]
  loop {
@@ -140,6 +220,7 @@ priv fn open_flags(path: std.ffi.CStr, exclusive: bool) -> Store needs { Native 
   if n == 0 { break }
   if n < 0 { let _ = try close(move db); fail Error.Io }
   if n < 16 {
+   db.recovery.recovered_tail = true
    if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
    break
   }
@@ -150,14 +231,18 @@ priv fn open_flags(path: std.ffi.CStr, exclusive: bool) -> Store needs { Native 
   let got = read_up_to(fd,db.end+16,mut payload[0..len])
   if got < 0 { let _ = try close(move db); fail Error.Io }
   if got.to_u64() < len {
+   db.recovery.recovered_tail = true
    if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
    break
   }
   if crc(payload[0..len]) != get32(header,12) || !valid(payload[0..len],count) {
    let _ = try close(move db); fail Error.Corrupt
   }
+  if !fits(db,payload[0..len],count) { let _ = try close(move db); fail Error.Bounds }
   apply(mut db,payload[0..len],count,db.end+16)
   db.end += 16+len
+  db.recovery.frames += 1
+  db.recovery.valid_bytes = db.end
  }
  move db
 }
@@ -165,30 +250,41 @@ pub fn commit(mut db: Store, b: Batch) needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
  if b.count == 0 { return }
  if db.end > 0x7fffffffffffffff - 16 - b.len { fail Error.Bounds }
+ if !fits(db,b.bytes[0..b.len],b.count) { fail Error.Bounds }
  let header = [0u8;16]
  put32(mut header,0,0x31545342)
  put32(mut header,4,b.len)
  put32(mut header,8,b.count)
  put32(mut header,12,crc(b.bytes[0..b.len]))
  db.poisoned = true
- if !write_exact(db.fd,db.end,header) || !write_exact(db.fd,db.end+16,b.bytes[0..b.len]) || Native.sync(74,db.fd) != 0 { fail Error.Io }
+ if !write_exact(db.fd,db.end,header) || !write_exact(db.fd,db.end+16,b.bytes[0..b.len]) || Native.sync(74,db.fd) != 0 { fail Error.Uncertain }
  apply(mut db,b.bytes[0..b.len],b.count,db.end+16)
  db.end += 16+b.len
  db.poisoned = false
+ db.generation = std.sync.next_unique_id()
 }
-pub fn get(db: Store, key: [u8], mut dst: [u8]) -> Option<u64> needs { Native } fails { Error } {
+/// Borrowed read position for submitting a positional read before any mutation
+/// or close. Never close, seek, write or lock the descriptor through this view.
+pub struct ReadSpan { pub fd: i32, pub offset: u64, pub size: u64 }
+pub fn locate(db: Store, key: [u8]) -> Option<ReadSpan> needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
- for e in db.entries {
-  if matches(e,key) {
-   if e.size > dst.len() { fail Error.Bounds }
-   if !read_exact(db.fd,e.offset,mut dst[0..e.size]) { fail Error.Io }
-   return .Some(e.size)
+ let pos = lower(db,key)
+ if pos < db.index.len() {
+  let e = db.entries[db.index[pos]]
+  if compare(e,key) == 0 {
+   return .Some(ReadSpan { fd: db.fd, offset: e.offset, size: e.size })
   }
  }
  .None
 }
+pub fn get(db: Store, key: [u8], mut dst: [u8]) -> Option<u64> needs { Native } fails { Error } {
+ let .Some(span) = locate(db,key)? else { return .None }
+ if span.size > dst.len() { fail Error.Bounds }
+ if !read_exact(span.fd,span.offset,mut dst[0..span.size]) { fail Error.Io }
+ .Some(span.size)
+}
 pub fn close(move db: Store) needs { Native } fails { Error } {
- let Store { fd, end: _, entries: _, poisoned: _ } = move db
+ let Store { fd, end: _, entries: _, index: _, owner: _, generation: _, recovery: _, poisoned: _ } = move db
  if Native.close(3,fd) != 0 { fail Error.Io }
 }
 
@@ -196,7 +292,15 @@ pub fn close(move db: Store) needs { Native } fails { Error } {
 // remains open and unchanged. The caller chooses how to publish the snapshot.
 pub fn checkpoint(db: Store, path: std.ffi.CStr) needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
- let target = create(path)?
+ checkpoint_at(db,-100,path)?
+}
+priv fn checkpoint_at(db: Store, dir: i32, path: std.ffi.CStr) needs { Native } fails { Error } {
+ let target = snapshot_at(db,dir,path)?
+ close(move target)?
+}
+priv fn snapshot_at(db: Store, dir: i32, path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ let target = open_flags(dir,path,true)?
  let ok = true
  let value = [0u8;4096]
  for e in db.entries {
@@ -206,9 +310,195 @@ pub fn checkpoint(db: Store, path: std.ffi.CStr) needs { Native } fails { Error 
   if !b.put(e.key[0..e.len],value[0..e.size]) { ok = false; break }
   if (try commit(mut target,b)).is_err() { ok = false; break }
  }
- let closed = (try close(move target)).is_ok()
- if !ok || !closed { fail Error.Io }
+ if Native.sync(74,target.fd) != 0 { ok = false }
+ if !ok { let _ = try close(move target); fail Error.Io }
+ move target
 }
 pub fn remove(path: std.ffi.CStr) needs { Native } fails { Error } {
  if Native.unlink(263,-100,path,0) != 0 { fail Error.Io }
 }
+
+/// Read-only validation never truncates or repairs the source.
+pub struct Verification { pub frames: u64, pub bytes: u64, pub incomplete_tail: bool }
+pub fn verify(path: std.ffi.CStr) -> Verification needs { Native } fails { Error } {
+ let fd = Native.open(257,-100,path,0x80000,0).to_i32()
+ if fd < 0 { fail Error.Io }
+ defer { let _ = Native.close(3,fd) }
+ let result = Verification { frames: 0, bytes: 0, incomplete_tail: false }
+ let header = [0u8;16]
+ let payload = [0u8;16384]
+ loop {
+  let n = read_up_to(fd,result.bytes,mut header)
+  if n < 0 { fail Error.Io }
+  if n == 0 { return result }
+  if n < 16 { result.incomplete_tail = true; return result }
+  if get32(header,0) != 0x31545342 { fail Error.Corrupt }
+  let len = get32(header,4)
+  let count = get32(header,8)
+  if len > CAP || count == 0 || count > len/9 || result.bytes > 0x7fffffffffffffff-16-len { fail Error.Corrupt }
+  let got = read_up_to(fd,result.bytes+16,mut payload[0..len])
+  if got < 0 { fail Error.Io }
+  if got.to_u64() < len { result.incomplete_tail = true; return result }
+  if crc(payload[0..len]) != get32(header,12) || !valid(payload[0..len],count) { fail Error.Corrupt }
+  result.bytes += 16+len
+  result.frames += 1
+ }
+ result
+}
+
+/// Cursor positions remain valid until the next successful commit.
+pub struct Cursor { priv slot: u64, priv owner: u64, priv generation: u64, priv prefix: [u8;128], priv prefix_len: u64 }
+pub fn cursor(db: Store) -> Cursor { Cursor { slot: 0, owner: db.owner, generation: db.generation, prefix: [0u8;128], prefix_len: 0 } }
+pub fn next(db: Store, mut it: Cursor, mut key: [u8], mut value: [u8]) -> Option<(u64,u64)>
+ needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ if it.owner != db.owner || it.generation != db.generation { fail Error.Invalid }
+ while it.slot < db.index.len() {
+  let e = db.entries[db.index[it.slot]]
+  if !e.live { it.slot += 1; continue }
+  if it.prefix_len > e.len { return .None }
+  for i in 0u64..it.prefix_len { if e.key[i] != it.prefix[i] { return .None } }
+  if key.len() < e.len || value.len() < e.size { fail Error.Bounds }
+  if !read_exact(db.fd,e.offset,mut value[0..e.size]) { fail Error.Io }
+  for i in 0..e.len { key[i] = e.key[i] }
+  it.slot += 1
+  return .Some((e.len,e.size))
+ }
+ .None
+}
+
+/// Publish a snapshot to a separate backup path in the supplied directory.
+/// The caller owns directory_fd and must exclusively control both names.
+/// Never use this to replace the live source while it is open.
+pub fn publish_backup(db: Store, temporary: std.ffi.CStr, destination: std.ffi.CStr, directory_fd: i32)
+ needs { Native } fails { Error } {
+ if directory_fd < 0 { fail Error.Invalid }
+ let target = snapshot_at(db,directory_fd,temporary)?
+ // Keep the snapshot locked through rename and directory sync.
+ let renamed = Native.rename(316,directory_fd,temporary,directory_fd,destination,1) == 0
+ let synced = if renamed { Native.sync(74,directory_fd) == 0 } else { false }
+ let closed = (try close(move target)).is_ok()
+ if !renamed { fail Error.Io }
+ if !synced || !closed { fail Error.PublishedUnsynced }
+}
+
+/// Compaction writes only current values to a new exclusive file.
+pub fn compact(db: Store, destination: std.ffi.CStr) needs { Native } fails { Error } {
+ checkpoint(db,destination)?
+}
+/// Restore a verified backup to a new exclusive file.
+pub fn restore(source: std.ffi.CStr, destination: std.ffi.CStr) needs { Native } fails { Error } {
+ let check = verify(source)?
+ if check.incomplete_tail { fail Error.Corrupt }
+ let db = open(source)?
+ let result = try checkpoint(db,destination)
+ let closed = try close(move db)
+ result?
+ closed?
+}
+/// Number of currently indexed keys.
+pub fn count(db: Store) -> u64 { db.index.len() }
+
+/// Publication succeeded in either case. A failed directory sync leaves
+/// persistence across power loss uncertain, while the handle follows the new file.
+pub enum Replacement { Synced, PublishedUnsynced }
+
+/// Available bytes on the filesystem containing an open directory.
+pub fn available_bytes(directory_fd: i32) -> u64 needs { Native } fails { Error } {
+ if directory_fd < 0 { fail Error.Invalid }
+ let data = [0u8;120]
+ if Native.statfs(138,directory_fd,mut data) != 0 { fail Error.Io }
+ let size = 0u64
+ let blocks = 0u64
+ for i in 0u64..8u64 {
+  size |= data[8+i].to_u64() << (8*i)
+  blocks |= data[32+i].to_u64() << (8*i)
+ }
+ if size == 0 { fail Error.Io }
+ if blocks > std.u64.MAX/size { return std.u64.MAX }
+ blocks*size
+}
+/// Compact and atomically replace the live path while holding both inode locks.
+/// Names are resolved relative to directory_fd. Use simple names without slashes.
+/// directory_fd must refer to their parent directory. The caller must control
+/// the directory and prevent concurrent renames outside this API.
+pub fn replace_compacted(mut db: Store, path: std.ffi.CStr, temporary: std.ffi.CStr, directory_fd: i32)
+ -> Replacement needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ if directory_fd < 0 { fail Error.Invalid }
+ if available_bytes(directory_fd)? < db.end { fail Error.NoSpace }
+ let current = Native.open(257,directory_fd.to_i64(),path,0x80000,0).to_i32()
+ if current < 0 { fail Error.Io }
+ let matches_path = same_file(db.fd,current)
+ let _ = Native.close(3,current)
+ if !matches_path { fail Error.Busy }
+ let replacement = snapshot_at(db,directory_fd,temporary)?
+ if Native.rename(316,directory_fd,temporary,directory_fd,path,0) != 0 {
+  let _ = try close(move replacement)
+  fail Error.Io
+ }
+ // Both inode locks remain held through rename. Move the replacement's
+ // verified index into the original handle before releasing the old inode.
+ let Store { fd, end, entries, index, .. } = move replacement
+ let old = db.fd
+ db.fd = fd
+ db.end = end
+ db.entries = entries
+ db.index = index
+ db.generation = std.sync.next_unique_id()
+ let _ = Native.close(3,old)
+ if Native.sync(74,directory_fd) == 0 { .Synced } else { .PublishedUnsynced }
+}
+
+/// Prefix scan starts at the first key greater than or equal to the prefix.
+/// Empty prefixes select all keys. The cursor stops when the prefix changes.
+pub fn prefix_cursor(db: Store, prefix: [u8]) -> Cursor fails { Error } {
+ if prefix.len() > 128 { fail Error.Bounds }
+ let it = cursor(db)
+ it.slot = lower(db,prefix)
+ it.prefix_len = prefix.len()
+ for i in 0u64..prefix.len() { it.prefix[i] = prefix[i] }
+ it
+}
+
+/// A bounded key for batched reads.
+@derive(Copy)
+pub struct ReadKey { priv bytes: [u8;128], priv len: u64 }
+pub fn read_key(key: [u8]) -> ReadKey fails { Error } {
+ if key.len() == 0 || key.len() > 128 { fail Error.Bounds }
+ let k = ReadKey { bytes: [0u8;128], len: key.len() }
+ for i in 0u64..key.len() { k.bytes[i] = key[i] }
+ k
+}
+pub enum ReadResult { Missing, Found { offset: u64, len: u64 } }
+/// Read up to 256 keys in input order into a packed output buffer. Duplicate
+/// keys have independent result entries. Missing keys consume no output bytes.
+/// On error discard the output buffer.
+pub fn get_many(db: Store, keys: [ReadKey], mut out: [u8]) -> Vec<ReadResult>
+ needs { Native } fails { Error } {
+ if keys.len() > 256 { fail Error.Bounds }
+ if db.poisoned { fail Error.Poisoned }
+ let results: Vec<ReadResult> = []
+ let used = 0u64
+ for k in keys {
+  let key = k.bytes[0..k.len]
+  let pos = lower(db,key)
+  if pos >= db.index.len() || compare(db.entries[db.index[pos]],key) != 0 {
+   results.push(.Missing)
+   continue
+  }
+  let e = db.entries[db.index[pos]]
+  if e.size > out.len()-used { fail Error.Bounds }
+  if !read_exact(db.fd,e.offset,mut out[used..used+e.size]) { fail Error.Io }
+  results.push(.Found { offset: used, len: e.size })
+  used += e.size
+ }
+ results
+}
+
+/// Statistics from opening this handle. Subsequent commits do not change them.
+@derive(Copy)
+pub struct RecoveryStats {
+ pub frames: u64, pub valid_bytes: u64, pub recovered_tail: bool
+}
+pub fn recovery_stats(db: Store) -> RecoveryStats { db.recovery }
