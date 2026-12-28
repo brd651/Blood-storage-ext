@@ -1,0 +1,4 @@
+.blood/
+.work/
+__pycache__/
+*.pyc

@@ -1,0 +1,161 @@
+namespace blood_storage
+
+test "batch validates limits and frame contents" {
+ let b = Batch.new()
+ assert !b.put([],b"x")
+ assert b.put(b"a",b"one")
+ assert b.delete(b"a")
+ assert valid(b.bytes[0..b.len],b.count)
+ assert !valid(b.bytes[0..b.len-1],b.count)
+}
+
+test "durable replay deletion and checkpoint" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-test.log"
+  let snapshot = c"/tmp/blood-storage-test.snapshot"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  let b = Batch.new()
+  assert b.put(b"a",b"first")
+  assert b.put(b"b",b"second")
+  assert (try commit(mut db,b)).is_ok()
+  let b2 = Batch.new()
+  assert b2.delete(b"a")
+  assert b2.put(b"b",b"updated")
+  assert (try commit(mut db,b2)).is_ok()
+  close(move db)?
+  let reopened = open(path)?
+  let value = [0u8;16]
+  assert (try get(reopened,b"a",mut value)) is .Ok(.None)
+  assert (try get(reopened,b"b",mut value)) is .Ok(.Some(7))
+  assert value[0..7] == b"updated"
+  assert (try checkpoint(reopened,snapshot)).is_ok()
+  defer { let _ = try remove(snapshot) }
+  close(move reopened)?
+  let compact = open(snapshot)?
+  assert (try get(compact,b"b",mut value)) is .Ok(.Some(7))
+  assert (try get(compact,b"a",mut value)) is .Ok(.None)
+  close(move compact)?
+ }
+}
+
+test "recovery truncates incomplete frames and preserves committed batches" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-torn-fixture.log"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  let b = Batch.new()
+  assert b.put(b"left",b"one")
+  assert b.put(b"right",b"two")
+  assert (try commit(mut db,b)).is_ok()
+  let end = db.end
+  close(move db)?
+  let fd = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd >= 0
+  // A valid header with an incomplete payload models a torn append.
+  let header = [0u8;16]
+  put32(mut header,0,0x31545342)
+  put32(mut header,4,32)
+  put32(mut header,8,2)
+  assert write_exact(fd,end,header)
+  assert write_exact(fd,end+16,[1u8,2,3])
+  assert Native.sync(74,fd) == 0
+  assert Native.close(3,fd) == 0
+  let recovered = open(path)?
+  let value = [0u8;8]
+  assert recovered.end == end
+  assert (try get(recovered,b"left",mut value)) is .Ok(.Some(3))
+  assert value[0..3] == b"one"
+  assert (try get(recovered,b"right",mut value)) is .Ok(.Some(3))
+  assert value[0..3] == b"two"
+  close(move recovered)?
+  let probe = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert probe >= 0
+  let tail = [0u8;1]
+  let n = read_up_to(probe,end,mut tail)
+  assert Native.close(3,probe) == 0
+  assert n == 0
+ }
+}
+
+test "complete corrupt frame is rejected without truncation" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-corrupt-fixture.log"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  let b = Batch.new()
+  assert b.put(b"key",b"value")
+  assert (try commit(mut db,b)).is_ok()
+  close(move db)?
+  let fd = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd >= 0
+  assert write_exact(fd,16,[0u8])
+  assert Native.sync(74,fd) == 0
+  assert Native.close(3,fd) == 0
+  match try open(path) {
+   .Ok(unexpected) => { let _ = try close(move unexpected); assert false },
+   .Err(.Corrupt) => (),
+   .Err(_) => assert false,
+  }
+  let fd2 = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd2 >= 0
+  let byte = [0u8;1]
+  let n = read_up_to(fd2,16,mut byte)
+  assert Native.close(3,fd2) == 0
+  assert n == 1
+ }
+}
+
+test "exclusive lock rejects a second opener until close" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-lock-fixture.log"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  match try open(path) {
+   .Ok(unexpected) => { let _ = try close(move unexpected); assert false },
+   .Err(.Busy) => (),
+   .Err(_) => assert false,
+  }
+  close(move db)?
+  let reopened = open(path)?
+  close(move reopened)?
+ }
+}
+
+test "batch replay publishes all operations together" {
+ provide { Native } {
+  let path = c"/tmp/blood-storage-batch-fixture.log"
+  let db = create(path)?
+  defer { let _ = try remove(path) }
+  let initial = Batch.new()
+  assert initial.put(b"a",b"old")
+  assert (try commit(mut db,initial)).is_ok()
+  let before = db.end
+  let b = Batch.new()
+  assert b.put(b"a",b"new")
+  assert b.put(b"b",b"added")
+  assert (try commit(mut db,b)).is_ok()
+  close(move db)?
+  let reopened = open(path)?
+  let value = [0u8;8]
+  assert (try get(reopened,b"a",mut value)) is .Ok(.Some(3))
+  assert value[0..3] == b"new"
+  assert (try get(reopened,b"b",mut value)) is .Ok(.Some(5))
+  assert value[0..5] == b"added"
+  let end = reopened.end
+  close(move reopened)?
+  // Remove the final byte of the second frame. Recovery must retain the
+  // preceding transaction and discard the entire incomplete batch.
+  let fd = Native.open(257,-100,path,0x80002,0).to_i32()
+  assert fd >= 0 && end > before
+  assert Native.truncate(77,fd,(end-1).to_i64()) == 0
+  assert Native.sync(74,fd) == 0
+  assert Native.close(3,fd) == 0
+  let recovered = open(path)?
+  assert recovered.end == before
+  assert (try get(recovered,b"a",mut value)) is .Ok(.Some(3))
+  assert value[0..3] == b"old"
+  assert (try get(recovered,b"b",mut value)) is .Ok(.None)
+  close(move recovered)?
+ }
+}

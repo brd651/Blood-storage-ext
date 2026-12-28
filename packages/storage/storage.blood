@@ -1,0 +1,214 @@
+namespace blood_storage
+// Linux system libc entry points, no third-party libraries.
+pub extern service Native {
+ fn open(n: i64, dir: i64, path: std.ffi.CStr, flags: i32, mode: u32) -> i64 = "syscall"
+ fn close(n: i64, fd: i32) -> i64 = "syscall"
+ fn read(n: i64, fd: i32, @ptr mut data: [u8], len: u64, offset: i64) -> i64 = "syscall"
+ fn write(n: i64, fd: i32, @ptr data: [u8], len: u64, offset: i64) -> i64 = "syscall"
+ fn sync(n: i64, fd: i32) -> i64 = "syscall"
+ fn truncate(n: i64, fd: i32, size: i64) -> i64 = "syscall"
+ fn lock(n: i64, fd: i32, flags: i32) -> i64 = "syscall"
+ fn unlink(n: i64, dir: i64, path: std.ffi.CStr, flags: i32) -> i64 = "syscall"
+}
+pub enum Error { Io, Busy, Corrupt, Invalid, Bounds, Poisoned }
+priv const CAP: u64 = 16384
+pub struct Batch { priv bytes: [u8; 16384], priv len: u64, priv count: u64 }
+priv struct Entry { key: [u8; 128], len: u64, offset: u64, size: u64, live: bool }
+pub linear struct Store { priv fd: i32, priv end: u64, priv entries: Vec<Entry>, priv poisoned: bool }
+pub fn Batch.new() -> Batch { Batch { bytes: [0u8; 16384], len: 0, count: 0 } }
+priv fn put32(mut b: [u8], p: u64, n: u64) {
+ for i in 0..4 { b[p+i] = ((n >> (8*i)) & 255).to_u8() }
+}
+priv fn get32(b: [u8], p: u64) -> u64 {
+ let n = 0u64
+ for i in 0..4 { n |= b[p+i].to_u64() << (8*i) }
+ n
+}
+priv fn crc(b: [u8]) -> u64 {
+ let c = 0xffffffffu32
+ for x in b {
+  c ^= x.to_u32()
+  for _ in 0..8 { c = if (c & 1) != 0 { (c >> 1) ^ 0xedb88320u32 } else { c >> 1 } }
+ }
+ (c ^ 0xffffffffu32).to_u64()
+}
+priv fn add(mut b: Batch, key: [u8], value: [u8], deleted: bool) -> bool {
+ if key.len() == 0 || key.len() > 128 || value.len() > 4096 { return false }
+ let need = 8 + key.len() + value.len()
+ if need > CAP - b.len { return false }
+ put32(mut b.bytes, b.len, key.len())
+ put32(mut b.bytes, b.len+4, if deleted { 0xffffffff } else { value.len() })
+ let p = b.len+8
+ for i in 0..key.len() { b.bytes[p+i] = key[i] }
+ for i in 0..value.len() { b.bytes[p+key.len()+i] = value[i] }
+ b.len += need
+ b.count += 1
+ true
+}
+pub fn Batch.put(mut b: Batch, key: [u8], value: [u8]) -> bool { add(mut b, key, value, false) }
+pub fn Batch.delete(mut b: Batch, key: [u8]) -> bool { add(mut b, key, [], true) }
+// Read until the buffer is full, EOF is reached, or an OS error occurs.
+priv fn read_up_to(fd: i32, offset: u64, mut dst: [u8]) -> i64 needs { Native } {
+ if offset > 0x7fffffffffffffff || dst.len() > 0x7fffffffffffffff - offset { return -1 }
+ let size = dst.len()
+ let p = 0u64
+ while p < size {
+  let n = Native.read(17,fd,mut dst[p..size],size-p,(offset+p).to_i64())
+  if n < 0 { return -1 }
+  if n == 0 { break }
+  p += n.to_u64()
+ }
+ p.to_i64()
+}
+priv fn read_exact(fd: i32, offset: u64, mut dst: [u8]) -> bool needs { Native } {
+ let size = dst.len()
+ let p = 0u64
+ while p < size {
+  let n = Native.read(17,fd, mut dst[p..size], size-p, (offset+p).to_i64())
+  if n <= 0 { return false }
+  p += n.to_u64()
+ }
+ true
+}
+priv fn write_exact(fd: i32, offset: u64, src: [u8]) -> bool needs { Native } {
+ let p = 0u64
+ while p < src.len() {
+  let n = Native.write(18,fd, src[p..src.len()], src.len()-p, (offset+p).to_i64())
+  if n <= 0 { return false }
+  p += n.to_u64()
+ }
+ true
+}
+priv fn matches(e: Entry, key: [u8]) -> bool {
+ if !e.live || e.len != key.len() { return false }
+ for i in 0..key.len() { if e.key[i] != key[i] { return false } }
+ true
+}
+priv fn valid(data: [u8], count: u64) -> bool {
+ let p = 0u64
+ for _ in 0..count {
+  if data.len()-p < 8 { return false }
+  let k = get32(data,p)
+  let v = get32(data,p+4)
+  p += 8
+  if k == 0 || k > 128 || k > data.len()-p { return false }
+  p += k
+  if v != 0xffffffff {
+   if v > 4096 || v > data.len()-p { return false }
+   p += v
+  }
+ }
+ p == data.len()
+}
+priv fn apply(mut db: Store, data: [u8], count: u64, base: u64) {
+ let p = 0u64
+ for _ in 0..count {
+  let k = get32(data,p)
+  let v = get32(data,p+4)
+  p += 8
+  let key = data[p..p+k]
+  for i in 0..db.entries.len() {
+   if matches(db.entries[i],key) { db.entries[i].live = false; break }
+  }
+  p += k
+  if v != 0xffffffff {
+   let e = Entry { key: [0u8;128], len: k, offset: base+p, size: v, live: true }
+   for i in 0..k { e.key[i] = key[i] }
+   let slot = db.entries.len()
+   for i in 0..db.entries.len() { if !db.entries[i].live { slot = i; break } }
+   if slot == db.entries.len() { db.entries.push(e) } else { db.entries[slot] = e }
+   p += v
+  }
+ }
+}
+pub fn open(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ open_flags(path, false)?
+}
+pub fn create(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ open_flags(path, true)?
+}
+priv fn open_flags(path: std.ffi.CStr, exclusive: bool) -> Store needs { Native } fails { Error } {
+ let flags = if exclusive { 0x800c2 } else { 0x80042 }
+ let fd = Native.open(257,-100,path,flags,384).to_i32()
+ if fd < 0 { fail Error.Io }
+ if Native.lock(73,fd,6) != 0 { let _ = Native.close(3,fd); fail Error.Busy }
+ let db = Store { fd, end: 0, entries: [], poisoned: false }
+ let header = [0u8;16]
+ let payload = [0u8;16384]
+ loop {
+  let n = read_up_to(fd,db.end,mut header)
+  if n == 0 { break }
+  if n < 0 { let _ = try close(move db); fail Error.Io }
+  if n < 16 {
+   if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
+   break
+  }
+  if get32(header,0) != 0x31545342 { let _ = try close(move db); fail Error.Corrupt }
+  let len = get32(header,4)
+  let count = get32(header,8)
+  if len > CAP || count == 0 || count > len / 9 || db.end > 0x7fffffffffffffff - 16 - len { let _ = try close(move db); fail Error.Corrupt }
+  let got = read_up_to(fd,db.end+16,mut payload[0..len])
+  if got < 0 { let _ = try close(move db); fail Error.Io }
+  if got.to_u64() < len {
+   if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
+   break
+  }
+  if crc(payload[0..len]) != get32(header,12) || !valid(payload[0..len],count) {
+   let _ = try close(move db); fail Error.Corrupt
+  }
+  apply(mut db,payload[0..len],count,db.end+16)
+  db.end += 16+len
+ }
+ move db
+}
+pub fn commit(mut db: Store, b: Batch) needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ if b.count == 0 { return }
+ if db.end > 0x7fffffffffffffff - 16 - b.len { fail Error.Bounds }
+ let header = [0u8;16]
+ put32(mut header,0,0x31545342)
+ put32(mut header,4,b.len)
+ put32(mut header,8,b.count)
+ put32(mut header,12,crc(b.bytes[0..b.len]))
+ db.poisoned = true
+ if !write_exact(db.fd,db.end,header) || !write_exact(db.fd,db.end+16,b.bytes[0..b.len]) || Native.sync(74,db.fd) != 0 { fail Error.Io }
+ apply(mut db,b.bytes[0..b.len],b.count,db.end+16)
+ db.end += 16+b.len
+ db.poisoned = false
+}
+pub fn get(db: Store, key: [u8], mut dst: [u8]) -> Option<u64> needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ for e in db.entries {
+  if matches(e,key) {
+   if e.size > dst.len() { fail Error.Bounds }
+   if !read_exact(db.fd,e.offset,mut dst[0..e.size]) { fail Error.Io }
+   return .Some(e.size)
+  }
+ }
+ .None
+}
+pub fn close(move db: Store) needs { Native } fails { Error } {
+ let Store { fd, end: _, entries: _, poisoned: _ } = move db
+ if Native.close(3,fd) != 0 { fail Error.Io }
+}
+
+// Write a compacted snapshot to a new, exclusively created file. The source
+// remains open and unchanged. The caller chooses how to publish the snapshot.
+pub fn checkpoint(db: Store, path: std.ffi.CStr) needs { Native } fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ let target = create(path)?
+ let ok = true
+ let value = [0u8;4096]
+ for e in db.entries {
+  if !e.live { continue }
+  if !read_exact(db.fd,e.offset,mut value[0..e.size]) { ok = false; break }
+  let b = Batch.new()
+  if !b.put(e.key[0..e.len],value[0..e.size]) { ok = false; break }
+  if (try commit(mut target,b)).is_err() { ok = false; break }
+ }
+ let closed = (try close(move target)).is_ok()
+ if !ok || !closed { fail Error.Io }
+}
+pub fn remove(path: std.ffi.CStr) needs { Native } fails { Error } {
+ if Native.unlink(263,-100,path,0) != 0 { fail Error.Io }
+}

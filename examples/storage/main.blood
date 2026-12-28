@@ -1,0 +1,21 @@
+namespace storage_demo
+pub fn main() -> u8 {
+ provide { blood_storage.Native } {
+  let path = c"/tmp/blood-storage-demo.log"
+  let db = blood_storage.create(path) catch { _ => return 1 }
+  defer { let _ = try blood_storage.remove(path) }
+  let batch = blood_storage.Batch.new()
+  if !batch.put(b"hello",b"world") { let _ = try blood_storage.close(move db); return 2 }
+  if (try blood_storage.commit(mut db,batch)).is_err() { let _ = try blood_storage.close(move db); return 3 }
+  if (try blood_storage.close(move db)).is_err() { return 4 }
+  let reopened = blood_storage.open(path) catch { _ => return 5 }
+  let value = [0u8;16]
+  let found = try blood_storage.get(reopened,b"hello",mut value)
+  let closed = (try blood_storage.close(move reopened)).is_ok()
+  match found {
+   .Ok(.Some(5)) => { if !closed || value[0..5] != b"world" { return 6 } },
+   _ => return 7,
+  }
+  0
+ }
+}
