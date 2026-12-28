@@ -59,4 +59,10 @@ adapters: check
 .PHONY: qualify
 qualify:
 	$(MAKE) package
-	$(MAKE) migration recovery benchmark adapters
+	$(MAKE) migration recovery benchmark adapters capacity
+
+.PHONY: capacity
+capacity: check
+	mkdir -p .work
+	$(BLOOD) build storage_capacity.main --release -o .work/storage_capacity
+	@set -eu; dir=$$(mktemp -d); (cd "$$dir" && "$(CURDIR)/.work/storage_capacity"); rmdir "$$dir"

@@ -1,0 +1,50 @@
+name: Native Blood qualification
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_TOOLCHAIN: '0.0.25'
+      BLOOD_OFFLINE: '1'
+      BLOOD_NO_VERDICT_CACHE: '1'
+      BLOOD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: blood-storage
+          persist-credentials: false
+      - name: Fetch the pinned SHA-256 runtime
+        run: |
+          revision=6d00430903727d7a6fa0fd86f4ee9b3049ecc80c684f3f97b1ec254c97502a59
+          git init --quiet --object-format=sha256 blood-runtime
+          git -C blood-runtime fetch --depth=1 https://github.com/brd651/Blood-runtime.git "$revision"
+          git -C blood-runtime checkout --quiet --detach "$revision"
+          test "$(git -C blood-runtime rev-parse HEAD)" = "$revision"
+      - name: Install pinned Linux compiler and test peers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18
+          curl --fail --silent --show-error --location --retry 3 -o "$RUNNER_TEMP/compiler.tgz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_TOOLCHAIN/blood-$BLOOD_TOOLCHAIN-linux-x86_64.tar.gz"
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $RUNNER_TEMP/compiler.tgz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/compiler"
+          tar xzf "$RUNNER_TEMP/compiler.tgz" -C "$RUNNER_TEMP/compiler"
+          echo "BLOOD=$(find "$RUNNER_TEMP/compiler" -type f -name blood -print -quit)" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=$(command -v clang-18)" >> "$GITHUB_ENV"
+      - name: Qualify source, static executable and optional adapters
+        run: |
+          PATH="/usr/bin:$PATH" make -C blood-storage qualify
+          cd blood-storage/.work/dist
+          sha256sum -c *-1.2.0-SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-storage-linux-x86_64
+          path: blood-storage/.work/dist/*
+          include-hidden-files: true
+          if-no-files-found: error

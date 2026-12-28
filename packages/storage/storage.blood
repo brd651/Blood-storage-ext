@@ -1,6 +1,6 @@
 namespace blood_storage
 // Linux system libc entry points, no third-party libraries.
-pub extern service Native {
+pub shareable extern service Native {
  fn open(n: i64, dir: i64, path: std.ffi.CStr, flags: i32, mode: u32) -> i64 = "syscall"
  fn close(n: i64, fd: i32) -> i64 = "syscall"
  fn read(n: i64, fd: i32, @ptr mut data: [u8], len: u64, offset: i64) -> i64 = "syscall"
@@ -13,9 +13,11 @@ pub extern service Native {
  fn rename(n: i64, olddir: i32, old: std.ffi.CStr, newdir: i32, new: std.ffi.CStr, flags: u32) -> i64 = "syscall"
  fn unlink(n: i64, dir: i64, path: std.ffi.CStr, flags: i32) -> i64 = "syscall"
 }
+@derive(Copy)
 pub enum Error { Io, Busy, Corrupt, Invalid, Bounds, Poisoned, NoSpace, Uncertain, PublishedUnsynced }
 priv const CAP: u64 = 16384
 pub const MAX_KEYS: u64 = 65536
+@derive(Copy)
 pub struct Batch { priv bytes: [u8; 16384], priv len: u64, priv count: u64 }
 priv struct Entry { key: [u8; 128], len: u64, offset: u64, size: u64, live: bool }
 pub linear struct Store { priv fd: i32, priv end: u64, priv entries: Vec<Entry>, priv index: Vec<u64>, priv owner: u64, priv generation: u64, priv recovery: RecoveryStats, priv poisoned: bool }
@@ -58,6 +60,7 @@ priv fn read_up_to(fd: i32, offset: u64, mut dst: [u8]) -> i64 needs { Native } 
  let p = 0u64
  while p < size {
   let n = Native.read(17,fd,mut dst[p..size],size-p,(offset+p).to_i64())
+  if n == -4 { continue }
   if n < 0 { return -1 }
   if n == 0 { break }
   p += n.to_u64()
@@ -69,15 +72,18 @@ priv fn read_exact(fd: i32, offset: u64, mut dst: [u8]) -> bool needs { Native }
  let p = 0u64
  while p < size {
   let n = Native.read(17,fd, mut dst[p..size], size-p, (offset+p).to_i64())
+  if n == -4 { continue }
   if n <= 0 { return false }
   p += n.to_u64()
  }
  true
 }
 priv fn write_exact(fd: i32, offset: u64, src: [u8]) -> bool needs { Native } {
+ if offset > 0x7fffffffffffffff || src.len() > 0x7fffffffffffffff-offset { return false }
  let p = 0u64
  while p < src.len() {
   let n = Native.write(18,fd, src[p..src.len()], src.len()-p, (offset+p).to_i64())
+  if n == -4 { continue }
   if n <= 0 { return false }
   p += n.to_u64()
  }
@@ -200,8 +206,21 @@ pub fn open(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
 pub fn create(path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
  open_flags(-100,path, true)?
 }
+/// Create under a caller-owned trusted directory and persist its new entry.
+pub fn create_at(directory_fd: i32, path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ if directory_fd < 0 { fail Error.Invalid }
+ let db = open_flags(directory_fd,path,true)?
+ if Native.sync(74,directory_fd) != 0 {
+  let _ = try close(move db)
+  fail Error.PublishedUnsynced
+ }
+ move db
+}
 priv fn open_flags(dir: i32, path: std.ffi.CStr, exclusive: bool) -> Store needs { Native } fails { Error } {
- let flags = if exclusive { 0x800c2 } else { 0x80042 }
+ open_mode(dir,path,exclusive,false)?
+}
+priv fn open_mode(dir: i32, path: std.ffi.CStr, exclusive: bool, readonly: bool) -> Store needs { Native } fails { Error } {
+ let flags = if exclusive { 0x800c2 } else if readonly { 0x80000 } else { 0x80042 }
  let fd = Native.open(257,dir.to_i64(),path,flags,384).to_i32()
  if fd < 0 { fail Error.Io }
  if Native.lock(73,fd,6) != 0 { let _ = Native.close(3,fd); fail Error.Busy }
@@ -220,6 +239,7 @@ priv fn open_flags(dir: i32, path: std.ffi.CStr, exclusive: bool) -> Store needs
   if n == 0 { break }
   if n < 0 { let _ = try close(move db); fail Error.Io }
   if n < 16 {
+   if readonly { let _ = try close(move db); fail Error.Corrupt }
    db.recovery.recovered_tail = true
    if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
    break
@@ -231,6 +251,7 @@ priv fn open_flags(dir: i32, path: std.ffi.CStr, exclusive: bool) -> Store needs
   let got = read_up_to(fd,db.end+16,mut payload[0..len])
   if got < 0 { let _ = try close(move db); fail Error.Io }
   if got.to_u64() < len {
+   if readonly { let _ = try close(move db); fail Error.Corrupt }
    db.recovery.recovered_tail = true
    if Native.truncate(77,fd,db.end.to_i64()) != 0 || Native.sync(74,fd) != 0 { let _ = try close(move db); fail Error.Io }
    break
@@ -247,6 +268,12 @@ priv fn open_flags(dir: i32, path: std.ffi.CStr, exclusive: bool) -> Store needs
  move db
 }
 pub fn commit(mut db: Store, b: Batch) needs { Native } fails { Error } {
+ commit_at_fault(mut db,b,0xffffffffffffffffu64,false)?
+}
+// Explicit fault parameters keep tests isolated without process-global hooks.
+// The normal entry point always permits the complete write and sync.
+priv fn commit_at_fault(mut db: Store, b: Batch, write_budget: u64, fail_sync: bool)
+ needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
  if b.count == 0 { return }
  if db.end > 0x7fffffffffffffff - 16 - b.len { fail Error.Bounds }
@@ -257,7 +284,10 @@ pub fn commit(mut db: Store, b: Batch) needs { Native } fails { Error } {
  put32(mut header,8,b.count)
  put32(mut header,12,crc(b.bytes[0..b.len]))
  db.poisoned = true
- if !write_exact(db.fd,db.end,header) || !write_exact(db.fd,db.end+16,b.bytes[0..b.len]) || Native.sync(74,db.fd) != 0 { fail Error.Uncertain }
+ let h = std.num.min(write_budget,16)
+ if !write_exact(db.fd,db.end,header[0..h]) || h != 16 { fail Error.Uncertain }
+ let n = std.num.min(write_budget-16,b.len)
+ if !write_exact(db.fd,db.end+16,b.bytes[0..n]) || n != b.len || fail_sync || Native.sync(74,db.fd) != 0 { fail Error.Uncertain }
  apply(mut db,b.bytes[0..b.len],b.count,db.end+16)
  db.end += 16+b.len
  db.poisoned = false
@@ -288,6 +318,27 @@ pub fn close(move db: Store) needs { Native } fails { Error } {
  if Native.close(3,fd) != 0 { fail Error.Io }
 }
 
+// Snapshot layout counts exactly the same encoded records that the writer
+// batches below. The index is stable for the duration of this borrowed call.
+pub fn snapshot_size(db: Store) -> u64 fails { Error } {
+ if db.poisoned { fail Error.Poisoned }
+ let total = 0u64
+ let payload = 0u64
+ for e in db.entries {
+  if !e.live { continue }
+  let need = 8+e.len+e.size
+  if need > CAP { fail Error.Bounds }
+  if payload == 0 || need > CAP-payload {
+   if total > 0x7fffffffffffffff-16 { fail Error.Bounds }
+   total += 16
+   payload = 0
+  }
+  if total > 0x7fffffffffffffff-need { fail Error.Bounds }
+  total += need
+  payload += need
+ }
+ total
+}
 // Write a compacted snapshot to a new, exclusively created file. The source
 // remains open and unchanged. The caller chooses how to publish the snapshot.
 pub fn checkpoint(db: Store, path: std.ffi.CStr) needs { Native } fails { Error } {
@@ -299,17 +350,43 @@ priv fn checkpoint_at(db: Store, dir: i32, path: std.ffi.CStr) needs { Native } 
  close(move target)?
 }
 priv fn snapshot_at(db: Store, dir: i32, path: std.ffi.CStr) -> Store needs { Native } fails { Error } {
+ snapshot_at_budget(db,dir,path,0xffffffffffffffffu64)?
+}
+// The optional ceiling is used by tests to exercise low-space handling
+// without filling a filesystem. Always inspect the newly created destination
+// descriptor so relative, absolute and cross-filesystem paths are covered.
+priv fn snapshot_at_budget(db: Store, dir: i32, path: std.ffi.CStr, ceiling: u64)
+ -> Store needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
+ let planned = snapshot_size(db)?
  let target = open_flags(dir,path,true)?
+ let free = match try available_bytes(target.fd) {
+  .Ok(n) => n,
+  .Err(e) => {
+   let _ = try close(move target)
+   let _ = Native.unlink(263,dir.to_i64(),path,0)
+   fail e
+  },
+ }
+ if planned > free || planned > ceiling {
+  let _ = try close(move target)
+  let _ = Native.unlink(263,dir.to_i64(),path,0)
+  fail Error.NoSpace
+ }
  let ok = true
  let value = [0u8;4096]
+ let batch = Batch.new()
  for e in db.entries {
   if !e.live { continue }
   if !read_exact(db.fd,e.offset,mut value[0..e.size]) { ok = false; break }
-  let b = Batch.new()
-  if !b.put(e.key[0..e.len],value[0..e.size]) { ok = false; break }
-  if (try commit(mut target,b)).is_err() { ok = false; break }
+  if !batch.put(e.key[0..e.len],value[0..e.size]) {
+   if (try commit(mut target,batch)).is_err() { ok = false; break }
+   batch = Batch.new()
+   if !batch.put(e.key[0..e.len],value[0..e.size]) { ok = false; break }
+  }
  }
+ if ok && (try commit(mut target,batch)).is_err() { ok = false }
+ if target.end != planned { ok = false }
  if Native.sync(74,target.fd) != 0 { ok = false }
  if !ok { let _ = try close(move target); fail Error.Io }
  move target
@@ -347,13 +424,13 @@ pub fn verify(path: std.ffi.CStr) -> Verification needs { Native } fails { Error
 }
 
 /// Cursor positions remain valid until the next successful commit.
-pub struct Cursor { priv slot: u64, priv owner: u64, priv generation: u64, priv prefix: [u8;128], priv prefix_len: u64 }
-pub fn cursor(db: Store) -> Cursor { Cursor { slot: 0, owner: db.owner, generation: db.generation, prefix: [0u8;128], prefix_len: 0 } }
+pub struct Cursor { priv slot: u64, priv owner: u64, priv generation: u64, priv prefix: [u8;128], priv prefix_len: u64, priv stop: u64 }
+pub fn cursor(db: Store) -> Cursor { Cursor { slot: 0, owner: db.owner, generation: db.generation, prefix: [0u8;128], prefix_len: 0, stop: db.index.len() } }
 pub fn next(db: Store, mut it: Cursor, mut key: [u8], mut value: [u8]) -> Option<(u64,u64)>
  needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
  if it.owner != db.owner || it.generation != db.generation { fail Error.Invalid }
- while it.slot < db.index.len() {
+ while it.slot < it.stop {
   let e = db.entries[db.index[it.slot]]
   if !e.live { it.slot += 1; continue }
   if it.prefix_len > e.len { return .None }
@@ -390,7 +467,7 @@ pub fn compact(db: Store, destination: std.ffi.CStr) needs { Native } fails { Er
 pub fn restore(source: std.ffi.CStr, destination: std.ffi.CStr) needs { Native } fails { Error } {
  let check = verify(source)?
  if check.incomplete_tail { fail Error.Corrupt }
- let db = open(source)?
+ let db = open_mode(-100,source,false,true)?
  let result = try checkpoint(db,destination)
  let closed = try close(move db)
  result?
@@ -424,16 +501,20 @@ pub fn available_bytes(directory_fd: i32) -> u64 needs { Native } fails { Error 
 /// the directory and prevent concurrent renames outside this API.
 pub fn replace_compacted(mut db: Store, path: std.ffi.CStr, temporary: std.ffi.CStr, directory_fd: i32)
  -> Replacement needs { Native } fails { Error } {
+ replace_at_fault(mut db,path,temporary,directory_fd,0)?
+}
+// Test-only fault stages simulate failure before rename or after publication.
+priv fn replace_at_fault(mut db: Store, path: std.ffi.CStr, temporary: std.ffi.CStr, directory_fd: i32, fault: u32)
+ -> Replacement needs { Native } fails { Error } {
  if db.poisoned { fail Error.Poisoned }
  if directory_fd < 0 { fail Error.Invalid }
- if available_bytes(directory_fd)? < db.end { fail Error.NoSpace }
  let current = Native.open(257,directory_fd.to_i64(),path,0x80000,0).to_i32()
  if current < 0 { fail Error.Io }
  let matches_path = same_file(db.fd,current)
  let _ = Native.close(3,current)
  if !matches_path { fail Error.Busy }
  let replacement = snapshot_at(db,directory_fd,temporary)?
- if Native.rename(316,directory_fd,temporary,directory_fd,path,0) != 0 {
+ if fault == 1 || Native.rename(316,directory_fd,temporary,directory_fd,path,0) != 0 {
   let _ = try close(move replacement)
   fail Error.Io
  }
@@ -447,7 +528,7 @@ pub fn replace_compacted(mut db: Store, path: std.ffi.CStr, temporary: std.ffi.C
  db.index = index
  db.generation = std.sync.next_unique_id()
  let _ = Native.close(3,old)
- if Native.sync(74,directory_fd) == 0 { .Synced } else { .PublishedUnsynced }
+ if fault != 2 && Native.sync(74,directory_fd) == 0 { .Synced } else { .PublishedUnsynced }
 }
 
 /// Prefix scan starts at the first key greater than or equal to the prefix.
@@ -458,6 +539,23 @@ pub fn prefix_cursor(db: Store, prefix: [u8]) -> Cursor fails { Error } {
  it.slot = lower(db,prefix)
  it.prefix_len = prefix.len()
  for i in 0u64..prefix.len() { it.prefix[i] = prefix[i] }
+ it
+}
+
+/// Scan the half-open lexicographic interval [lower_key, upper_key).
+pub fn range_cursor(db: Store, lower_key: [u8], upper_key: [u8]) -> Cursor fails { Error } {
+ if lower_key.len() > 128 || upper_key.len() > 128 { fail Error.Bounds }
+ let n = std.num.min(lower_key.len(),upper_key.len())
+ let order = 0i32
+ for i in 0..n {
+  if lower_key[i] < upper_key[i] { order = -1; break }
+  if lower_key[i] > upper_key[i] { order = 1; break }
+ }
+ if order > 0 || (order == 0 && lower_key.len() > upper_key.len()) { fail Error.Invalid }
+ let it = cursor(db)
+ it.slot = lower(db,lower_key)
+ it.stop = lower(db,upper_key)
+ if it.slot > it.stop { fail Error.Invalid }
  it
 }
 

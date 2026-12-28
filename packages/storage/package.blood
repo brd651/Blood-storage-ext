@@ -1,1 +1,1 @@
-Package { name: "blood_storage", version: "1.0.0", ffi: Ffi { symbols: ["syscall"] } }
+Package { name: "blood_storage", version: "1.2.0", ffi: Ffi { symbols: ["syscall"] } }

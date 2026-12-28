@@ -1,4 +1,22 @@
-# Blood-storage 1.0.0 compatibility and validation
+# Blood-storage compatibility and validation
+
+## 1.2.0
+
+The snapshot preflight and writer share batched layout rules. The tests
+cover short space, dirty tails, writer handoff, worker completion after
+cancellation, and the 65,536-key limit. Reopen an uncertain store before retrying.
+
+For the optional [saved-input pilot](../examples/offline_pilot/main.blood),
+build `blood build storage_offline_pilot.main --release -o pilot`. Run the
+binary from a fresh directory containing two read-only classic PCAP copies
+named `first.pcap` and `second.pcap`. It compares ordered ranges with the
+record headers before and after reopen and backup restore. The generated
+pilot logs belong in that disposable directory. Existing application databases
+are outside this exercise.
+
+See [release checks](release.md) and the [current API snapshot](api-1.2.txt).
+
+## Historical 1.0.0 baseline
 
 The checked-in [two-frame log](../fixtures/v0.1.0.log) was written by
 the 0.1.0 store at commit `3e223bd12e25b5fbc04a60bf6ed367a3c3094018`.
@@ -18,7 +36,7 @@ The optional worker checks the value visible at submission even if a newer
 value has already been committed. Power cuts, controller caches and an
 interruption inside the kernel's fsync call have not been simulated.
 
-## Sample measurement
+### Historical sample measurement
 
 One optimized run on WSL2 ext4 with a Ryzen 9 5900X used 1.914 s for 1,000
 durable single-operation commits. Grouping the same number of operations
@@ -28,7 +46,7 @@ and 4,096 distinct binary keys, 1,024 indexed reads took 0.707, 0.811 and
 0.888 ms respectively. GNU time measured 3,008 KiB peak process RSS.
 These are local samples and depend on storage, cache state and host load.
 
-## Reproducing the release checks
+### Historical release checks
 
 Linux x86-64, Blood 0.0.25 and its bundled standard library, Clang 21,
 GNU Make, binutils, coreutils and Python 3 were used. Set `BLOOD` and

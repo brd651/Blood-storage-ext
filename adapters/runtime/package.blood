@@ -1,5 +1,5 @@
 Package {
- name: "blood_storage_runtime", version: "1.0.0"
+ name: "blood_storage_runtime", version: "1.2.0"
  caps: [.Scheduler], ffi: Ffi {}
  deps: [
   Dep { name: "blood_storage", source: .Path { path: "../../packages/storage" }, allow_ffi: true },

@@ -15,7 +15,7 @@ import tarfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-BASELINE = ROOT / "docs/api-1.0.txt"
+BASELINE = ROOT / "docs/api-1.2.txt"
 VERSION = (ROOT / "VERSION").read_text().strip()
 
 
@@ -81,11 +81,50 @@ def declarations():
     return name, [manifest, *sorted(lines)]
 
 
+def adapter_api():
+    """Index optional packages even when a core checkout has no siblings."""
+    lines = []
+    for manifest in sorted((ROOT / "adapters").glob("*/package.blood")):
+        prefix = manifest.parent.relative_to(ROOT).as_posix()
+        text = normalize(manifest.read_text())
+        version = re.search(r'version:\s*"([^"]+)"', text)
+        if not version or version[1] != VERSION:
+            sys.exit(f"Version mismatch in {prefix}")
+        lines.append(prefix + " | " + re.sub(r'version:\s*"[^"]+"', 'version: "*"', text))
+        for source in sorted(manifest.parent.glob("*.blood")):
+            if source == manifest or source.name.endswith("_tests.blood"):
+                continue
+            text = re.sub(r"//[^\n]*", "", source.read_text())
+            for start in re.finditer(r"(?m)^[ \t]*(?:@derive\([^)]*\)\s*)?pub\s+(?=(?:(?:linear|extern|shareable)\s+)*(?:fn|struct|enum|service|type|const)\b)", text):
+                value = text[start.start():]
+                kind = re.match(r".*?\bpub\s+(?:(?:linear|extern|shareable)\s+)*(\w+)", value, re.S)[1]
+                if kind in ("const", "type"):
+                    declaration = value.splitlines()[0]
+                else:
+                    depth = 0
+                    for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[{}]', value):
+                        if token[0] == "{":
+                            if depth == 0 and kind == "fn" and not re.search(
+                                    r'\b(?:from|needs|fails)\s*$', value[:token.start()]):
+                                declaration = value[:token.start()]
+                                break
+                            depth += 1
+                        elif token[0] == "}":
+                            depth -= 1
+                            if depth == 0 and kind != "fn":
+                                declaration = value[:token.end()]
+                                break
+                    else:
+                        sys.exit(f"Incomplete declaration in {source}")
+                lines.append(prefix + " | " + normalize(declaration))
+    return sorted(lines)
+
+
 def sources():
     files = {}
     names = [".gitignore", "VERSION", "workspace.blood", "Makefile"]
     for glob in ("*.md", "*LICENSE*", "packages/**/*", "examples/**/*", "tests/**/*",
-                 "docs/**/*", "tools/**/*", "fixtures/**/*", "adapters/**/*"):
+                 ".github/workflows/*", "integration/**/*", "docs/**/*", "tools/**/*", "fixtures/**/*", "adapters/**/*"):
         names.extend(p.relative_to(ROOT).as_posix() for p in ROOT.glob(glob) if p.is_file())
     for name in sorted(set(names)):
         p = ROOT / name
@@ -113,6 +152,16 @@ def package(name, runtime):
     files["prebuilt/" + demo] = exe.read_bytes(), 0o755
     for license_name in ("LICENSE", "UNICODE-LICENSE.txt", "THIRD-PARTY-NOTICES.md"):
         files["notices/blood/" + license_name] = (runtime / "notices/blood" / license_name).read_bytes(), 0o644
+    manifest = {
+        "target": "linux-x86_64", "name": name, "version": VERSION,
+        "compiler": subprocess.check_output([os.environ.get("BLOOD", "blood"), "--version"], text=True).strip(),
+        "cc": subprocess.check_output([os.environ.get("BLOOD_CC", "clang"), "--version"], text=True).splitlines()[0],
+        "runtime": (runtime / "VERSION").read_text().strip(),
+        "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "api_sha256": hashlib.sha256(BASELINE.read_bytes()).hexdigest(),
+        "executable_sha256": hashlib.sha256(exe.read_bytes()).hexdigest(),
+    }
+    files["prebuilt/build.json"] = (json.dumps(manifest, indent=2, sort_keys=True).encode()+b"\n", 0o644)
     write_kit(kit, prefix, files)
     sums = "".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (source, kit))
     (dist / (prefix + "-SHA256SUMS")).write_text(sums)
@@ -126,6 +175,7 @@ if __name__ == "__main__":
     mode.add_argument("--bundle", type=Path, help="Path to blood-runtime after make verify and make static")
     args = parser.parse_args()
     library, api = declarations()
+    api += adapter_api()
     if args.record:
         BASELINE.parent.mkdir(parents=True, exist_ok=True)
         BASELINE.write_text("\n".join(api) + "\n")

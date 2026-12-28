@@ -1,0 +1,5 @@
+Package {
+ name: "storage_capacity", version: "1.2.0", entry: "storage_capacity.main"
+ ffi: Ffi {}
+ deps: [Dep { name: "blood_storage", source: .Path { path: "../../packages/storage" }, allow_ffi: true }]
+}

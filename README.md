@@ -1,4 +1,6 @@
-# Blood storage 1.0.0
+# Blood storage 1.2.0
+
+[Release changes](CHANGELOG.md) · [Verification and rollback](docs/release.md) · [Reporting issues](SECURITY.md)
 
 A Linux x86-64 single-writer embedded key/value store written in Blood.
 Use Blood 0.0.25 and its matching standard library, Clang 21 and GNU Make.
@@ -102,9 +104,34 @@ The lower-level `locate` view borrows the descriptor only until the next
 mutation or close. Never close, seek, lock or write through this view.
 Commits and replacement remain synchronous.
 
+## Bounded maintenance
+
+`snapshot_size` counts the encoded bytes produced by the batched snapshot
+writer. `replace_compacted` checks that size against available space before
+writing. The check does not reserve space. Use `create_at` with a trusted
+parent directory descriptor to sync a newly created directory entry.
+
+The optional `blood_storage_runtime` adapter provides `WriterQueue.new`,
+`submit_commit`, `submit_replace`, `dispatch`, `finish`, `take`,
+`cancel_wait`, `stop` and `drained`. Serialize access to the queue through
+one coordinator. Send each dispatched command to the single worker owning the
+Store. That worker calls `execute` with its trusted replacement names and
+directory descriptor, then returns the outcome to the coordinator for
+`finish`. Dispatch at most one command at a time. Queue capacity includes
+unclaimed completions. The adapter does not start a worker thread or run
+arbitrary jobs through the runtime blocking pool.
+
+Stopping admission still requires draining accepted work and taking every
+completion before closing the Store or joining the worker. Cancellation of a
+queued command returns Cancelled. Cancellation of an active wait marks the
+completion abandoned and leaves the operation running. Inspect its actual
+outcome before retrying. After Uncertain, close and reopen the poisoned Store
+and reconcile the operation. PublishedUnsynced requires inspecting the
+published file and directory durability.
+
 ## Release checks
 
-Run `make qualify` to build and check the 1.0.0 artifacts. See the
+Run `make qualify` to build and check the 1.2.0 artifacts. See the
 [compatibility and validation notes](docs/validation.md) for migration,
 optional test dependencies and known limits. The
-[core API snapshot](docs/api-1.0.txt) records the package grants and declarations.
+[API snapshot](docs/api-1.2.txt) records the package grants and declarations.

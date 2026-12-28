@@ -1,0 +1,46 @@
+namespace storage_capacity
+// Run in an empty temporary directory. Full-capacity qualification is
+// intentionally separate from the ordinary native test suite.
+pub fn main() -> u8 {
+ provide { blood_storage.Native, std.os.Libc, std.sys.Env.Snapshot } {
+  let path = c"capacity.log"
+  defer { let _ = try blood_storage.remove(path) }
+  {
+  let db = blood_storage.create(path) catch { _ => return 1 }
+  defer { let _ = try blood_storage.close(move db) }
+  let inserted = 0u64
+  for size in [64u64,1024u64,4096u64,65536u64] {
+   let start = std.perf.now_ns()
+   while inserted < size {
+    let batch = blood_storage.Batch.new()
+    for _ in 0u64..64u64 {
+     let key = [(inserted >> 8).to_u8(),(inserted & 255).to_u8()]
+     if !batch.put(key,b"value") { return 2 }
+     inserted += 1
+    }
+    if (try blood_storage.commit(mut db,batch)).is_err() { return 3 }
+   }
+   let write_ns = std.perf.now_ns()-start
+   let read_start = std.perf.now_ns()
+   let value = [0u8;16]
+   for i in 0u64..1024u64 {
+    let id = (i*337)%size
+    let key = [(id >> 8).to_u8(),(id & 255).to_u8()]
+    if !((try blood_storage.get(db,key,mut value)) is .Ok(.Some(5))) { return 4 }
+   }
+   let read_ns = std.perf.now_ns()-read_start
+   let bytes = blood_storage.snapshot_size(db) catch { _ => return 5 }
+   std.os.print("keys=${size} write_ns=${write_ns} read_ns=${read_ns} snapshot_bytes=${bytes}\n") catch { _ => return 6 }
+  }
+  let overflow = blood_storage.Batch.new()
+  if !overflow.put(b"extra",b"value") { return 7 }
+  if !((try blood_storage.commit(mut db,overflow)) is .Err(blood_storage.Error.Bounds)) { return 8 }
+  }
+  let start = std.perf.now_ns()
+  let reopened = blood_storage.open(path) catch { _ => return 10 }
+  defer { let _ = try blood_storage.close(move reopened) }
+  if blood_storage.count(reopened) != blood_storage.MAX_KEYS { return 11 }
+  std.os.print("replay_ns=${std.perf.now_ns()-start}\n") catch { _ => return 12 }
+  0
+ }
+}

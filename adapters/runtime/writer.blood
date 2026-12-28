@@ -1,0 +1,297 @@
+namespace blood_storage_runtime
+
+// The queue is owned by one coordinator. A dedicated application worker
+// owns the Store and executes each dispatched command outside the queue lock.
+// The runtime blocking pool is used only for its supported descriptor I/O.
+pub enum WriterError { Invalid, Full, Closed, Stale }
+@derive(Copy, std.Eq)
+pub struct WriteTicket { priv owner: u64, priv generation: u64, priv slot: u64 }
+@derive(Copy)
+pub enum WriteOutcome {
+ Committed, Replaced, PublishedUnsynced, Failed { error: blood_storage.Error }, Cancelled
+}
+@derive(Copy)
+priv struct Slot {
+ generation: u64, state: u32, kind: u32, abandoned: bool,
+ batch: blood_storage.Batch, outcome: WriteOutcome
+}
+pub struct WriterQueue {
+ priv owner: u64, priv generation: u64, priv slots: Vec<Slot>, priv closing: bool,
+ priv active: bool
+}
+pub struct WriteCommand {
+ pub ticket: WriteTicket, priv kind: u32, priv batch: blood_storage.Batch
+}
+pub struct WriteCompletion {
+ pub ticket: WriteTicket, pub abandoned: bool, pub outcome: WriteOutcome
+}
+
+pub fn WriterQueue.new(capacity: u64) -> WriterQueue fails { WriterError } {
+ if capacity == 0 || capacity > 64 { fail WriterError.Invalid }
+ let slots: Vec<Slot> = []
+ for _ in 0..capacity {
+  slots.push(Slot { generation: 0, state: 0, kind: 0, abandoned: false,
+   batch: blood_storage.Batch.new(), outcome: .Cancelled })
+ }
+ WriterQueue { owner: std.sync.next_unique_id(), generation: 0, slots, closing: false, active: false }
+}
+priv fn enqueue(mut q: WriterQueue, kind: u32, batch: blood_storage.Batch)
+ -> WriteTicket fails { WriterError } {
+ if q.closing { fail WriterError.Closed }
+ for i in 0..q.slots.len() {
+  if q.slots[i].state != 0 { continue }
+  if q.generation == 0xffffffffffffffffu64 { fail WriterError.Closed }
+  q.generation += 1
+  q.slots[i] = Slot { generation: q.generation, state: 1, kind,
+   abandoned: false, batch, outcome: .Cancelled }
+  return WriteTicket { owner: q.owner, generation: q.generation, slot: i }
+ }
+ fail WriterError.Full
+}
+pub fn WriterQueue.submit_commit(mut q: WriterQueue, batch: blood_storage.Batch)
+ -> WriteTicket fails { WriterError } { enqueue(mut q,0,batch)? }
+pub fn WriterQueue.submit_replace(mut q: WriterQueue)
+ -> WriteTicket fails { WriterError } { enqueue(mut q,1,blood_storage.Batch.new())? }
+priv fn current(q: WriterQueue, t: WriteTicket) -> bool {
+ t.owner == q.owner && t.slot < q.slots.len() && q.slots[t.slot].generation == t.generation
+}
+/// Cancel queued work or abandon an active wait. Active side effects continue.
+pub fn WriterQueue.cancel_wait(mut q: WriterQueue, t: WriteTicket) -> bool {
+ if !current(q,t) { return false }
+ let state = q.slots[t.slot].state
+ if state == 1 {
+  q.slots[t.slot].state = 3
+  q.slots[t.slot].outcome = .Cancelled
+  true
+ } else if state == 2 {
+  q.slots[t.slot].abandoned = true
+  true
+ } else { false }
+}
+/// Dispatch at most one command. Complete it before dispatching another.
+pub fn WriterQueue.dispatch(mut q: WriterQueue) -> Option<WriteCommand> {
+ if q.active { return .None }
+ let best = 0xffffffffffffffffu64
+ let slot = 0u64
+ for i in 0..q.slots.len() {
+  if q.slots[i].state == 1 && q.slots[i].generation < best {
+   best = q.slots[i].generation
+   slot = i
+  }
+ }
+ if best == 0xffffffffffffffffu64 { return .None }
+ q.active = true
+ q.slots[slot].state = 2
+ let ticket = WriteTicket { owner: q.owner, generation: best, slot }
+ .Some(WriteCommand { ticket, kind: q.slots[slot].kind, batch: q.slots[slot].batch })
+}
+/// Called only by the worker holding the exclusive Store. Replacement names
+/// and directory must be controlled by that worker for the whole operation.
+pub fn execute(command: WriteCommand, mut store: blood_storage.Store,
+ path: std.ffi.CStr, temporary: std.ffi.CStr, directory_fd: i32)
+ -> WriteOutcome needs { blood_storage.Native } {
+ if command.kind == 0 {
+  match try blood_storage.commit(mut store,command.batch) {
+   .Ok(_) => .Committed,
+   .Err(e) => .Failed { error: e },
+  }
+ } else {
+  match try blood_storage.replace_compacted(mut store,path,temporary,directory_fd) {
+   .Ok(.Synced) => .Replaced,
+   .Ok(.PublishedUnsynced) => .PublishedUnsynced,
+   .Err(e) => .Failed { error: e },
+  }
+ }
+}
+pub fn WriterQueue.finish(mut q: WriterQueue, ticket: WriteTicket, outcome: WriteOutcome) -> bool {
+ if !current(q,ticket) || q.slots[ticket.slot].state != 2 || !q.active { return false }
+ q.slots[ticket.slot].outcome = outcome
+ q.slots[ticket.slot].state = 3
+ q.active = false
+ true
+}
+/// Take completed outcomes, including abandoned active operations.
+pub fn WriterQueue.take(mut q: WriterQueue) -> Option<WriteCompletion> {
+ for i in 0..q.slots.len() {
+  if q.slots[i].state != 3 { continue }
+  let ticket = WriteTicket { owner: q.owner, generation: q.slots[i].generation, slot: i }
+  let completion = WriteCompletion { ticket, abandoned: q.slots[i].abandoned, outcome: q.slots[i].outcome }
+  q.slots[i].state = 0
+  return .Some(completion)
+ }
+ .None
+}
+/// Stop admission. Dispatch remaining commands and take all completions.
+pub fn WriterQueue.stop(mut q: WriterQueue) { q.closing = true }
+pub fn WriterQueue.drained(q: WriterQueue) -> bool {
+ if q.active { return false }
+ for s in q.slots { if s.state != 0 { return false } }
+ true
+}
+
+test "writer queue retains active outcomes and cancels queued work" {
+ provide { blood_storage.Native, std.Unsafe } {
+  let path = c"/tmp/blood-storage-writer-test.log"
+  let db = blood_storage.create(path)?
+  defer { let _ = try blood_storage.close(move db) }
+  defer { let _ = try blood_storage.remove(path) }
+  let q = WriterQueue.new(2)?
+  let b = blood_storage.Batch.new()
+  assert b.put(b"key",b"value")
+  let first = q.submit_commit(b)?
+  let second = q.submit_replace()?
+  assert (try q.submit_replace()) is .Err(WriterError.Full)
+  let .Some(command) = q.dispatch() else { assert false; return }
+  assert q.dispatch().is_none()
+  assert q.cancel_wait(first)
+  assert q.cancel_wait(second)
+  let outcome = execute(command,mut db,path,c"/tmp/blood-storage-writer-test.tmp",-1)
+  assert q.finish(first,outcome)
+  q.stop()
+  assert (try q.submit_replace()) is .Err(WriterError.Closed)
+  let .Some(a) = q.take() else { assert false; return }
+  let .Some(bc) = q.take() else { assert false; return }
+  assert a.abandoned && a.outcome is .Committed
+  assert !bc.abandoned && bc.outcome is .Cancelled
+  assert q.drained()
+ }
+}
+
+// Consumer exercise. The worker opens and owns the store on its own OS
+// thread. The coordinator mutex protects only the queue, never disk I/O.
+priv struct ExerciseState {
+ queue: WriterQueue, ready: bool, dispatched: bool, proceed: bool, done: bool, failed: bool
+}
+priv struct ExerciseWorker { shared: std.sync.Shared<std.sync.Mutex<ExerciseState>> }
+priv fn exercise_worker(move w: ExerciseWorker) -> u64 needs { blood_storage.Native } {
+ let ExerciseWorker { shared } = move w
+ let opened = try blood_storage.open(c"/tmp/blood-storage-thread-exercise.log")
+ match opened {
+  .Err(_) => {
+   std.sync.Shared.with_mutex(shared) { mut s => s.failed = true; s.done = true }
+   std.sync.Shared.release_mutex(move shared)
+   return 0
+  },
+  .Ok(db) => {
+   let directory = blood_storage.Native.open(257,-100,c"/tmp",0x90000,0).to_i32()
+   if directory < 0 {
+    let _ = try blood_storage.close(move db)
+    std.sync.Shared.with_mutex(shared) { mut s => s.failed = true; s.done = true }
+    std.sync.Shared.release_mutex(move shared)
+    return 0
+   }
+   std.sync.Shared.with_mutex(shared) { mut s => s.ready = true }
+   let deadline = std.perf.now_ns()+10000000000
+   let count = 0u64
+   loop {
+    if std.perf.now_ns() >= deadline {
+     std.sync.Shared.with_mutex(shared) { mut s => s.failed = true }
+     break
+    }
+    let command = std.sync.Shared.with_mutex(shared) { mut s =>
+     let cmd = s.queue.dispatch()
+     if cmd.is_some() { s.dispatched = true }
+     cmd
+    }
+    if command is .Some(cmd) {
+     // Hold the dispatched command until the coordinator has cancelled its
+     // wait and checked the competing opener. No mutex is held here.
+     loop {
+      let go = std.sync.Shared.with_mutex(shared) { mut s => s.proceed }
+      if go || std.perf.now_ns() >= deadline { break }
+     }
+     let ticket = cmd.ticket
+     let outcome = execute(cmd,mut db,c"/tmp/blood-storage-thread-exercise.log",
+      c"/tmp/blood-storage-thread-exercise.tmp",directory)
+     std.sync.Shared.with_mutex(shared) { mut s =>
+      if !s.queue.finish(ticket,outcome) { s.failed = true }
+     }
+     count += 1
+    } else {
+     let stop = std.sync.Shared.with_mutex(shared) { mut s => s.queue.drained() && s.done }
+     if stop { break }
+    }
+   }
+   if (try blood_storage.close(move db)).is_err() {
+    std.sync.Shared.with_mutex(shared) { mut s => s.failed = true }
+   }
+   let _ = blood_storage.Native.close(3,directory)
+   std.sync.Shared.release_mutex(move shared)
+   count
+  },
+ }
+}
+
+test "dedicated writer drains cancellation replacement and pressure" {
+ provide { blood_storage.Native, std.Unsafe, std.sys.Threads.Live } {
+  let path = c"/tmp/blood-storage-thread-exercise.log"
+  let temp = c"/tmp/blood-storage-thread-exercise.tmp"
+  defer { let _ = try blood_storage.remove(path) }
+  defer { let _ = try blood_storage.remove(temp) }
+  let initial = blood_storage.create(path)?
+  blood_storage.close(move initial)?
+  let queue = WriterQueue.new(2)?
+  let batch = blood_storage.Batch.new()
+  assert batch.put(b"record",b"value")
+  let first = queue.submit_commit(batch)?
+  let second = queue.submit_replace()?
+  assert (try queue.submit_replace()) is .Err(WriterError.Full)
+  let shared = std.sync.Shared.new_mutex(ExerciseState {
+   queue, ready: false, dispatched: false, proceed: false, done: false, failed: false
+  })
+  let ref_shared = std.sync.Shared.share(shared)
+  let worker = ExerciseWorker { shared: move ref_shared }
+  let options = std.sys.Thread.Options { name: .Some("storage-exercise"), stack_bytes: .None }
+  match std.sys.Thread.spawn(move worker,options,exercise_worker) {
+   .Err(e) => {
+    let ExerciseWorker { shared: unused } = move e.arg
+    std.sync.Shared.release_mutex(move unused)
+    std.sync.Shared.release_mutex(move shared)
+    assert false
+   },
+   .Ok(thread) => {
+    let deadline = std.perf.now_ns()+8000000000
+    let dispatched = false
+    loop {
+     dispatched = std.sync.Shared.with_mutex(shared) { mut s => s.ready && s.dispatched }
+     if dispatched || std.perf.now_ns() >= deadline { break }
+    }
+    // A competing writer must not acquire the active inode.
+    let contender = try blood_storage.open(path)
+    let busy = false
+    match contender {
+     .Err(blood_storage.Error.Busy) => { busy = true },
+     .Err(_) => {},
+     .Ok(other) => { let _ = try blood_storage.close(move other) },
+    }
+    let cancelled = std.sync.Shared.with_mutex(shared) { mut s =>
+     let marked = s.queue.cancel_wait(first)
+     s.proceed = true
+     s.queue.stop()
+     marked
+    }
+    let commits = 0u64
+    let replaced = 0u64
+    loop {
+     let completion = std.sync.Shared.with_mutex(shared) { mut s => s.queue.take() }
+     if completion is .Some(c) {
+      if c.ticket == first && c.abandoned && c.outcome is .Committed { commits += 1 }
+      if c.ticket == second && c.outcome is .Replaced { replaced += 1 }
+     }
+     let empty = std.sync.Shared.with_mutex(shared) { mut s => s.queue.drained() }
+     if empty || std.perf.now_ns() >= deadline { break }
+    }
+    std.sync.Shared.with_mutex(shared) { mut s => s.done = true }
+    let count = std.sys.Thread.join(move thread)
+    let failed = std.sync.Shared.with_mutex(shared) { mut s => s.failed }
+    std.sync.Shared.release_mutex(move shared)
+    assert dispatched && busy && cancelled && !failed
+    assert commits == 1 && replaced == 1 && count == 2
+    let reopened = blood_storage.open(path)?
+    let value = [0u8;16]
+    assert (try blood_storage.get(reopened,b"record",mut value)) is .Ok(.Some(5))
+    blood_storage.close(move reopened)?
+   },
+  }
+ }
+}
